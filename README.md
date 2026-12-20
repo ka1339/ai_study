@@ -1,25 +1,22 @@
-# LibTorch speed-control example
+# LibTorch speed-control training and Rust GUI
 
-This C++ program trains a small neural network to control a simulated vehicle's
-speed. It uses LibTorch and the `Plotter` utility to save plots and CSV data for
-the first and last training episodes.
+The C++ library uses LibTorch to train a small neural network that controls a
+simulated vehicle's speed. Rust calls its C ABI directly, and the library writes
+CSV data for the first and last training episodes. The Rust desktop GUI displays
+those results.
 
-## Build
-
-Set the LibTorch installation path in `CMakeLists.txt` if it differs from
-`C:/libtorch`, then configure and build:
+## Run
 
 ```powershell
-cmake -S . -B build
-cmake --build build --config Release
+cargo run --manifest-path gui/Cargo.toml
 ```
 
-Run the executable from the project root so its output is written to
-`generated/`:
-
-```powershell
-.\build\Release\libtorch_test.exe
-```
-
-The generated folder contains `episode1.svg`, `episode150.svg`, and their CSV
-data files. Both `build/` and `generated/` are excluded from Git.
+Cargo runs `gui/build.rs`, which configures CMake and builds the C++ shared
+library before starting the GUI. When the GUI opens, Rust calls the C++ training
+function through FFI; training progress and errors are reported in the window.
+The first and last episode graphs are loaded from `generated/episode1.csv` and
+`generated/episode150.csv`. The C++ build currently expects LibTorch at
+`C:/libtorch`; update `CMAKE_PREFIX_PATH` in `CMakeLists.txt` if needed. CMake
+and a compatible C++ compiler must be installed. The GUI loads Windows'
+`malgun.ttf` font for Korean text. Both `build/`, `generated/`, and Rust's
+`gui/target/` are excluded from Git.
