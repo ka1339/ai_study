@@ -10,6 +10,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::thread;
 
 const EPISODES: [(usize, &str); 2] = [(1, "episode1.csv"), (150, "episode150.csv")];
+const INFERENCE_STEPS: usize = 300;
 
 #[derive(Clone)]
 struct Sample {
@@ -22,6 +23,11 @@ struct Sample {
 struct Episode {
     number: usize,
     samples: Vec<Sample>,
+}
+
+struct ModelResponse {
+    current_speeds: Vec<f32>,
+    accelerations: Vec<f32>,
 }
 
 enum TrainingEvent {
@@ -38,6 +44,11 @@ struct TrainingApp {
     receiver: Option<Receiver<TrainingEvent>>,
     log: String,
     font_warning: Option<String>,
+    target_speed: f32,
+    models_loaded: bool,
+    first_model_response: Option<ModelResponse>,
+    middle_model_response: Option<ModelResponse>,
+    last_model_response: Option<ModelResponse>,
 }
 
 impl TrainingApp {
@@ -56,10 +67,70 @@ impl TrainingApp {
             receiver: None,
             log: String::new(),
             font_warning: None,
+            target_speed: 80.0,
+            models_loaded: false,
+            first_model_response: None,
+            middle_model_response: None,
+            last_model_response: None,
         };
         app.reload_results();
+        if app.load_saved_models().is_ok() {
+            app.update_model_responses();
+        }
         app.start_training();
         app
+    }
+
+    fn library_path(&self) -> PathBuf {
+        self.project_dir
+            .join("build")
+            .join("Release")
+            .join(format!("speed_trainer.{}", std::env::consts::DLL_EXTENSION))
+    }
+
+    fn model_path(&self, episode: usize) -> PathBuf {
+        self.project_dir
+            .join("generated")
+            .join(format!("model_episode{episode}.pt"))
+    }
+
+    fn load_saved_models(&mut self) -> Result<(), String> {
+        let library_path = self.library_path();
+        let first_model_path = self.model_path(1);
+        let middle_model_path = self.model_path(75);
+        let last_model_path = self.model_path(150);
+        load_saved_models(
+            &library_path,
+            &first_model_path,
+            &middle_model_path,
+            &last_model_path,
+        )?;
+        self.models_loaded = true;
+        Ok(())
+    }
+
+    fn update_model_responses(&mut self) {
+        if !self.models_loaded {
+            return;
+        }
+        let library_path = self.library_path();
+        let first = run_model_inference(&library_path, 1, self.target_speed);
+        let middle = run_model_inference(&library_path, 75, self.target_speed);
+        let last = run_model_inference(&library_path, 150, self.target_speed);
+        match (first, middle, last) {
+            (Ok(first), Ok(middle), Ok(last)) => {
+                self.first_model_response = Some(first);
+                self.middle_model_response = Some(middle);
+                self.last_model_response = Some(last);
+            }
+            (first, middle, last) => {
+                self.status = first
+                    .err()
+                    .or_else(|| middle.err())
+                    .or_else(|| last.err())
+                    .unwrap_or_else(|| "모델 추론에 실패했습니다.".to_owned());
+            }
+        }
     }
 
     fn reload_results(&mut self) {
@@ -135,7 +206,15 @@ impl TrainingApp {
                     match result {
                         Ok(()) => {
                             self.reload_results();
-                            self.status = "학습이 완료되었습니다.".to_owned();
+                            match self.load_saved_models() {
+                                Ok(()) => {
+                                    self.update_model_responses();
+                                    self.status = "학습 완료: 첫 번째/마지막 모델을 저장하고 그래프를 갱신했습니다.".to_owned();
+                                }
+                                Err(error) => {
+                                    self.status = format!("학습은 완료했지만 저장된 모델을 불러오지 못했습니다: {error}");
+                                }
+                            }
                         }
                         Err(error) => {
                             self.status = format!("C++ 학습 실패: {error}");
@@ -159,6 +238,10 @@ type RunTraining = unsafe extern "C" fn(
     *mut c_char,
     usize,
 ) -> i32;
+type LoadSavedModels =
+    unsafe extern "C" fn(*const c_char, *const c_char, *const c_char, *mut c_char, usize) -> i32;
+type RunModelInference =
+    unsafe extern "C" fn(i32, f32, *mut f32, *mut f32, usize, *mut c_char, usize) -> i32;
 
 #[cfg(windows)]
 type TrainerLibrary = libloading::os::windows::Library;
@@ -201,14 +284,17 @@ fn run_cpp_training(
     output_dir: &Path,
     sender: &Sender<TrainingEvent>,
 ) -> Result<(), String> {
-    let library = load_trainer_library(library_path)?;
-    let run_training = unsafe {
-        library
-            .as_ref()
-            .expect("trainer library initialized")
-            .get::<RunTraining>(b"run_training\0")
-    }
-    .map_err(|error| format!("C++ 학습 함수 연결 실패: {error}"))?;
+    let run_training = {
+        let library = load_trainer_library(library_path)?;
+        unsafe {
+            library
+                .as_ref()
+                .expect("trainer library initialized")
+                .get::<RunTraining>(b"run_training\0")
+                .map(|symbol| *symbol)
+        }
+        .map_err(|error| format!("C++ 학습 함수 연결 실패: {error}"))?
+    };
 
     let output_path = CString::new(output_dir.to_string_lossy().as_bytes())
         .map_err(|error| format!("결과 경로를 C++에 전달할 수 없습니다: {error}"))?;
@@ -235,6 +321,100 @@ fn run_cpp_training(
             Err(error.into_owned())
         }
     }
+}
+
+fn path_to_c_string(path: &Path) -> Result<CString, String> {
+    CString::new(path.to_string_lossy().as_bytes())
+        .map_err(|error| format!("파일 경로를 C++에 전달할 수 없습니다: {error}"))
+}
+
+fn load_saved_models(
+    library_path: &Path,
+    first_model_path: &Path,
+    middle_model_path: &Path,
+    last_model_path: &Path,
+) -> Result<(), String> {
+    if !first_model_path.is_file() || !middle_model_path.is_file() || !last_model_path.is_file() {
+        return Err("저장된 모델이 없습니다.".to_owned());
+    }
+
+    let load_models = {
+        let library = load_trainer_library(library_path)?;
+        unsafe {
+            library
+                .as_ref()
+                .expect("trainer library initialized")
+                .get::<LoadSavedModels>(b"load_saved_models\0")
+                .map(|symbol| *symbol)
+        }
+        .map_err(|error| format!("모델 로드 함수 연결 실패: {error}"))?
+    };
+
+    let first_path = path_to_c_string(first_model_path)?;
+    let middle_path = path_to_c_string(middle_model_path)?;
+    let last_path = path_to_c_string(last_model_path)?;
+    let mut error_buffer = vec![0_i8; 2048];
+    let result = unsafe {
+        load_models(
+            first_path.as_ptr(),
+            middle_path.as_ptr(),
+            last_path.as_ptr(),
+            error_buffer.as_mut_ptr(),
+            error_buffer.len(),
+        )
+    };
+    if result != 0 {
+        return Err(read_ffi_error(&error_buffer, result));
+    }
+    Ok(())
+}
+
+fn read_ffi_error(error_buffer: &[i8], result: i32) -> String {
+    let error = unsafe { CStr::from_ptr(error_buffer.as_ptr()) }.to_string_lossy();
+    if error.is_empty() {
+        format!("C++ 함수가 오류 코드 {result}를 반환했습니다.")
+    } else {
+        error.into_owned()
+    }
+}
+
+fn run_model_inference(
+    library_path: &Path,
+    model_number: i32,
+    target_speed: f32,
+) -> Result<ModelResponse, String> {
+    let infer = {
+        let library = load_trainer_library(library_path)?;
+        unsafe {
+            library
+                .as_ref()
+                .expect("trainer library initialized")
+                .get::<RunModelInference>(b"run_model_inference\0")
+                .map(|symbol| *symbol)
+        }
+        .map_err(|error| format!("모델 추론 함수 연결 실패: {error}"))?
+    };
+
+    let mut response = ModelResponse {
+        current_speeds: vec![0.0; INFERENCE_STEPS],
+        accelerations: vec![0.0; INFERENCE_STEPS],
+    };
+    let mut error_buffer = vec![0_i8; 2048];
+    let result = unsafe {
+        infer(
+            model_number,
+            target_speed,
+            response.current_speeds.as_mut_ptr(),
+            response.accelerations.as_mut_ptr(),
+            INFERENCE_STEPS,
+            error_buffer.as_mut_ptr(),
+            error_buffer.len(),
+        )
+    };
+    if result != 0 {
+        return Err(read_ffi_error(&error_buffer, result));
+    }
+    Ok(response)
 }
 
 extern "C" fn on_training_log(message: *const c_char, user_data: *mut c_void) {
@@ -274,30 +454,72 @@ impl eframe::App for TrainingApp {
                 ui.colored_label(egui::Color32::DARK_RED, warning);
             }
 
-            if !self.episodes.is_empty() {
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    for (index, episode) in self.episodes.iter().enumerate() {
-                        let label = format!("Episode {}", episode.number);
-                        if ui
-                            .selectable_label(self.selected_episode == index, label)
-                            .clicked()
-                        {
-                            self.selected_episode = index;
-                        }
-                    }
-                });
+            ui.add_space(8.0);
+            let target_changed = ui
+                .add(
+                    egui::Slider::new(&mut self.target_speed, 0.0..=180.0)
+                        .text("목표 속도 (km/h)")
+                        .step_by(1.0),
+                )
+                .changed();
+            if target_changed {
+                self.update_model_responses();
+            }
 
-                let episode = &self.episodes[self.selected_episode];
-                if let Some(first) = episode.samples.first() {
-                    ui.label(format!(
-                        "목표 속도: {:.1} km/h  |  마지막 측정 속도: {:.1} km/h  |  가속 출력: {:.1}%",
-                        first.target_speed,
-                        episode.samples.last().unwrap().current_speed,
-                        episode.samples.last().unwrap().acceleration
-                    ));
-                }
-                draw_chart(ui, episode);
+            if let (Some(first), Some(middle), Some(last)) = (
+                &self.first_model_response,
+                &self.middle_model_response,
+                &self.last_model_response,
+            ) {
+                ui.columns(3, |columns| {
+                    draw_inference_chart(
+                        &mut columns[0],
+                        "1회차 학습 모델",
+                        first,
+                        self.target_speed,
+                    );
+                    draw_inference_chart(
+                        &mut columns[1],
+                        "75회차 학습 모델",
+                        middle,
+                        self.target_speed,
+                    );
+                    draw_inference_chart(
+                        &mut columns[2],
+                        "마지막 학습 모델",
+                        last,
+                        self.target_speed,
+                    );
+                });
+            } else if !self.training {
+                ui.label("모델을 준비하는 중입니다. 학습 완료 후 목표 속도에 따른 그래프가 표시됩니다.");
+            }
+
+            if !self.episodes.is_empty() {
+                ui.collapsing("학습 당시 에피소드 기록", |ui| {
+                    ui.horizontal(|ui| {
+                        for (index, episode) in self.episodes.iter().enumerate() {
+                            let label = format!("Episode {}", episode.number);
+                            if ui
+                                .selectable_label(self.selected_episode == index, label)
+                                .clicked()
+                            {
+                                self.selected_episode = index;
+                            }
+                        }
+                    });
+
+                    let episode = &self.episodes[self.selected_episode];
+                    if let Some(first) = episode.samples.first() {
+                        ui.label(format!(
+                            "목표 속도: {:.1} km/h  |  마지막 측정 속도: {:.1} km/h  |  가속 출력: {:.1}%",
+                            first.target_speed,
+                            episode.samples.last().unwrap().current_speed,
+                            episode.samples.last().unwrap().acceleration
+                        ));
+                    }
+                    draw_chart(ui, episode);
+                });
             }
 
             if !self.log.is_empty() {
@@ -346,6 +568,118 @@ fn load_episode(path: &Path, number: usize) -> Result<Episode, String> {
     }
 
     Ok(Episode { number, samples })
+}
+
+fn draw_inference_chart(
+    ui: &mut egui::Ui,
+    title: &str,
+    response: &ModelResponse,
+    target_speed: f32,
+) {
+    ui.heading(title);
+    let desired_size = egui::vec2(ui.available_width(), 300.0);
+    let (response_area, painter) = ui.allocate_painter(desired_size, egui::Sense::hover());
+    let outer = response_area.rect;
+    painter.rect_filled(outer, 4.0, egui::Color32::from_rgb(250, 250, 252));
+
+    let plot = egui::Rect::from_min_max(
+        outer.min + egui::vec2(44.0, 20.0),
+        outer.max - egui::vec2(40.0, 38.0),
+    );
+    let x_max = response.current_speeds.len().saturating_sub(1).max(1) as f32;
+    let x_at = |step: usize| plot.left() + step as f32 / x_max * plot.width();
+    let speed_y = |value: f32| plot.bottom() - value / 180.0 * plot.height();
+    let acceleration_y = |value: f32| plot.bottom() - value / 100.0 * plot.height();
+
+    for speed in (0..=180).step_by(45) {
+        let y = speed_y(speed as f32);
+        painter.line_segment(
+            [egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)],
+            egui::Stroke::new(1.0_f32, egui::Color32::LIGHT_GRAY),
+        );
+        painter.text(
+            egui::pos2(plot.left() - 6.0, y),
+            egui::Align2::RIGHT_CENTER,
+            speed.to_string(),
+            egui::FontId::default(),
+            egui::Color32::DARK_GRAY,
+        );
+    }
+
+    for fraction in 0..=5 {
+        let step = (x_max * fraction as f32 / 5.0).round() as usize;
+        let x = x_at(step.min(response.current_speeds.len().saturating_sub(1)));
+        painter.line_segment(
+            [egui::pos2(x, plot.top()), egui::pos2(x, plot.bottom())],
+            egui::Stroke::new(1.0_f32, egui::Color32::from_gray(235)),
+        );
+        painter.text(
+            egui::pos2(x, plot.bottom() + 6.0),
+            egui::Align2::CENTER_TOP,
+            step.to_string(),
+            egui::FontId::default(),
+            egui::Color32::DARK_GRAY,
+        );
+    }
+
+    let target_y = speed_y(target_speed);
+    painter.line_segment(
+        [
+            egui::pos2(plot.left(), target_y),
+            egui::pos2(plot.right(), target_y),
+        ],
+        egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(214, 39, 40)),
+    );
+    let speed_points = response
+        .current_speeds
+        .iter()
+        .enumerate()
+        .map(|(step, speed)| egui::pos2(x_at(step), speed_y(*speed)))
+        .collect();
+    painter.add(egui::Shape::line(
+        speed_points,
+        egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(31, 119, 180)),
+    ));
+    let acceleration_points = response
+        .accelerations
+        .iter()
+        .enumerate()
+        .map(|(step, acceleration)| egui::pos2(x_at(step), acceleration_y(*acceleration)))
+        .collect();
+    painter.add(egui::Shape::line(
+        acceleration_points,
+        egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(44, 160, 44)),
+    ));
+
+    let legend_y = outer.top() + 5.0;
+    for (index, (label, color)) in [
+        ("목표 속도", egui::Color32::from_rgb(214, 39, 40)),
+        ("출력 속도", egui::Color32::from_rgb(31, 119, 180)),
+        ("가속 출력", egui::Color32::from_rgb(44, 160, 44)),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let x = plot.left() + index as f32 * 94.0;
+        painter.line_segment(
+            [
+                egui::pos2(x, legend_y + 7.0),
+                egui::pos2(x + 14.0, legend_y + 7.0),
+            ],
+            egui::Stroke::new(2.0_f32, *color),
+        );
+        painter.text(
+            egui::pos2(x + 17.0, legend_y + 7.0),
+            egui::Align2::LEFT_CENTER,
+            *label,
+            egui::FontId::default(),
+            egui::Color32::DARK_GRAY,
+        );
+    }
+
+    if let Some(final_speed) = response.current_speeds.last() {
+        ui.label(format!("최종 출력 속도: {final_speed:.1} km/h"));
+    }
 }
 
 fn draw_chart(ui: &mut egui::Ui, episode: &Episode) {
@@ -588,6 +922,29 @@ mod tests {
                 .count(),
             301
         );
+        assert!(output_dir.join("model_episode1.pt").is_file());
+        assert!(output_dir.join("model_episode75.pt").is_file());
+        assert!(output_dir.join("model_episode150.pt").is_file());
+        load_saved_models(
+            &library_path,
+            &output_dir.join("model_episode1.pt"),
+            &output_dir.join("model_episode75.pt"),
+            &output_dir.join("model_episode150.pt"),
+        )
+        .unwrap();
+        for model_number in [1, 75, 150] {
+            let response = run_model_inference(&library_path, model_number, 80.0).unwrap();
+            assert_eq!(response.current_speeds.len(), INFERENCE_STEPS);
+            assert_eq!(response.accelerations.len(), INFERENCE_STEPS);
+            assert!(response
+                .current_speeds
+                .iter()
+                .all(|speed| { speed.is_finite() && (0.0..=180.0).contains(speed) }));
+            assert!(response
+                .accelerations
+                .iter()
+                .all(|acceleration| acceleration.is_finite()));
+        }
         fs::remove_dir_all(output_dir).unwrap();
     }
 

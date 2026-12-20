@@ -1,5 +1,6 @@
 #include <torch/torch.h>
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <iomanip>
 #include <cstdlib>
@@ -9,6 +10,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <mutex>
 
 #if defined(_WIN32)
 #define SPEED_TRAINER_EXPORT __declspec(dllexport)
@@ -97,6 +99,28 @@ struct SpeedController : torch::nn::Module
     torch::nn::Linear fc1{nullptr}, fc2{nullptr}, fc3{nullptr};
 };
 
+static std::mutex saved_models_mutex;
+static std::shared_ptr<SpeedController> first_saved_model;
+static std::shared_ptr<SpeedController> middle_saved_model;
+static std::shared_ptr<SpeedController> last_saved_model;
+
+static void save_model(const std::shared_ptr<SpeedController> &model, const std::filesystem::path &path)
+{
+    torch::serialize::OutputArchive archive;
+    model->save(archive);
+    archive.save_to(path.string());
+}
+
+static std::shared_ptr<SpeedController> load_model(const std::filesystem::path &path)
+{
+    auto model = std::make_shared<SpeedController>();
+    torch::serialize::InputArchive archive;
+    archive.load_from(path.string());
+    model->load(archive);
+    model->eval();
+    return model;
+}
+
 extern "C" SPEED_TRAINER_EXPORT int run_training(
     const char *output_directory,
     TrainingLogCallback log_callback,
@@ -110,6 +134,7 @@ extern "C" SPEED_TRAINER_EXPORT int run_training(
             throw std::invalid_argument("Output directory is null.");
 
         const auto output_path = std::filesystem::u8path(output_directory);
+        std::filesystem::create_directories(output_path);
 
         auto model = std::make_shared<SpeedController>();
 
@@ -181,9 +206,24 @@ extern "C" SPEED_TRAINER_EXPORT int run_training(
                     emit_log(log_callback, user_data, progress.str());
                 }
             }
+
+            if (episode == 1)
+            {
+                save_model(model, output_path / "model_episode1.pt");
+                emit_log(log_callback, user_data, "Episode 1 모델 저장 완료");
+            }
+            if (episode == 75)
+            {
+                save_model(model, output_path / "model_episode75.pt");
+                emit_log(log_callback, user_data, "Episode 75 모델 저장 완료");
+            }
+            if (episode == 150)
+            {
+                save_model(model, output_path / "model_episode150.pt");
+                emit_log(log_callback, user_data, "Episode 150 모델 저장 완료");
+            }
         }
 
-        std::filesystem::create_directories(output_path);
         write_episode_csv(output_path / "episode1.csv", t_first, x_target_first, x_current_first, x_accel_first);
         write_episode_csv(output_path / "episode150.csv", t_last, x_target_last, x_current_last, x_accel_last);
 
@@ -202,6 +242,100 @@ extern "C" SPEED_TRAINER_EXPORT int run_training(
     catch (...)
     {
         set_error_message(error_buffer, error_capacity, "Unknown C++ training error.");
+        return 1;
+    }
+}
+
+extern "C" SPEED_TRAINER_EXPORT int load_saved_models(
+    const char *first_model_path,
+    const char *middle_model_path,
+    const char *last_model_path,
+    char *error_buffer,
+    size_t error_capacity) noexcept
+{
+    try
+    {
+        if (!first_model_path || !middle_model_path || !last_model_path)
+            throw std::invalid_argument("Model path is null.");
+
+        auto first = load_model(std::filesystem::u8path(first_model_path));
+        auto middle = load_model(std::filesystem::u8path(middle_model_path));
+        auto last = load_model(std::filesystem::u8path(last_model_path));
+        {
+            std::lock_guard<std::mutex> lock(saved_models_mutex);
+            first_saved_model = std::move(first);
+            middle_saved_model = std::move(middle);
+            last_saved_model = std::move(last);
+        }
+        return 0;
+    }
+    catch (const std::exception &e)
+    {
+        set_error_message(error_buffer, error_capacity, e.what());
+        return 1;
+    }
+    catch (...)
+    {
+        set_error_message(error_buffer, error_capacity, "Unknown model loading error.");
+        return 1;
+    }
+}
+
+extern "C" SPEED_TRAINER_EXPORT int run_model_inference(
+    int model_number,
+    float target_speed,
+    float *current_speeds,
+    float *accelerations,
+    size_t sample_count,
+    char *error_buffer,
+    size_t error_capacity) noexcept
+{
+    try
+    {
+        if (model_number != 1 && model_number != 75 && model_number != 150)
+            throw std::invalid_argument("Model number must be 1, 75, or 150.");
+        if (!std::isfinite(target_speed) || target_speed < 0.0f || target_speed > 180.0f)
+            throw std::invalid_argument("Target speed must be between 0 and 180 km/h.");
+        if (!current_speeds || !accelerations || sample_count == 0)
+            throw std::invalid_argument("Inference output buffer is invalid.");
+
+        std::shared_ptr<SpeedController> model;
+        {
+            std::lock_guard<std::mutex> lock(saved_models_mutex);
+            if (model_number == 1)
+                model = first_saved_model;
+            else if (model_number == 75)
+                model = middle_saved_model;
+            else
+                model = last_saved_model;
+        }
+        if (!model)
+            throw std::runtime_error("Saved models have not been loaded.");
+
+        torch::NoGradGuard no_grad;
+        VehicleTensor car;
+        const auto normalized_target = target_speed / 180.0f;
+        for (size_t step = 0; step < sample_count; ++step)
+        {
+            auto state = torch::tensor(
+                             {normalized_target, car.speed.item<float>() / 180.0f},
+                             torch::kFloat32)
+                             .view({1, 2});
+            auto acceleration = model->forward(state);
+            auto next_speed = car.update(acceleration);
+            current_speeds[step] = next_speed.item<float>();
+            accelerations[step] = acceleration.item<float>();
+        }
+        return 0;
+    }
+    catch (const std::exception &e)
+    {
+        set_error_message(error_buffer, error_capacity, e.what());
+        return 1;
+    }
+    catch (...)
+    {
+        set_error_message(error_buffer, error_capacity, "Unknown inference error.");
         return 1;
     }
 }
