@@ -14,13 +14,15 @@ cargo run --manifest-path gui/Cargo.toml
 Cargo runs `gui/build.rs`, which configures CMake and builds the C++ shared
 library before starting the GUI. When the GUI opens, Rust calls the C++ training
 function through FFI; training progress and errors are reported in the window.
-The model weights after episodes 1, 75, and 150 are saved as
-`generated/model_episode1.pt`, `generated/model_episode75.pt`, and
-`generated/model_episode150.pt`. Adjusting the target-speed slider runs all
-three saved models against the same target and updates their speed and
-acceleration graphs for comparison. The training episode records are also
-saved as `generated/episode1.csv` and
-`generated/episode150.csv`. The C++ build currently expects LibTorch at
+The trainer runs 300 episodes and saves model weights after episodes 25, 75,
+150, and 300 as `generated/model_episode25.pt`, `generated/model_episode75.pt`,
+`generated/model_episode150.pt`, and `generated/model_episode300.pt`. The GUI
+compares all four models against the same target speed. Each graph advances the
+vehicle simulation every 0.1 seconds and shows the latest 300 samples. Changing
+the target speed preserves the current vehicle speed and history, then
+continues control toward the new target. Training records for episodes 25 and
+300 are saved as `generated/episode25.csv` and `generated/episode300.csv`. The
+C++ build currently expects LibTorch at
 `C:/libtorch`; update `CMAKE_PREFIX_PATH` in `CMakeLists.txt` if needed. CMake
 and a compatible C++ compiler must be installed. The GUI loads Windows'
 `malgun.ttf` font for Korean text. Both `build/`, `generated/`, and Rust's

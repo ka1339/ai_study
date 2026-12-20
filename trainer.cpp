@@ -1,5 +1,6 @@
 #include <torch/torch.h>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <iomanip>
@@ -100,9 +101,10 @@ struct SpeedController : torch::nn::Module
 };
 
 static std::mutex saved_models_mutex;
-static std::shared_ptr<SpeedController> first_saved_model;
-static std::shared_ptr<SpeedController> middle_saved_model;
-static std::shared_ptr<SpeedController> last_saved_model;
+static std::shared_ptr<SpeedController> model_25;
+static std::shared_ptr<SpeedController> model_75;
+static std::shared_ptr<SpeedController> model_150;
+static std::shared_ptr<SpeedController> model_300;
 
 static void save_model(const std::shared_ptr<SpeedController> &model, const std::filesystem::path &path)
 {
@@ -142,16 +144,16 @@ extern "C" SPEED_TRAINER_EXPORT int run_training(
 
         VehicleTensor my_car;
 
-        float first_target_speed = 0.0f;
-        float last_target_speed = 0.0f;
+        float target_speed_25 = 0.0f;
+        float target_speed_300 = 0.0f;
 
-        // Capture the first and last episodes for the Rust GUI.
-        std::vector<double> t_first, x_target_first, x_current_first, x_accel_first;
-        std::vector<double> t_last, x_target_last, x_current_last, x_accel_last;
+        // Capture the selected training episodes for the Rust GUI.
+        std::vector<double> t_25, x_target_25, x_current_25, x_accel_25;
+        std::vector<double> t_300, x_target_300, x_current_300, x_accel_300;
 
         emit_log(log_callback, user_data, "--- AI Speed Control: Learning Smooth Throttle ---");
 
-        for (int episode = 1; episode <= 150; ++episode)
+        for (int episode = 1; episode <= 300; ++episode)
         {
             float target_speed = (float)(rand() % 80 + 40);
             my_car.reset();
@@ -176,22 +178,22 @@ extern "C" SPEED_TRAINER_EXPORT int run_training(
                 loss.backward();
                 optimizer.step();
 
-                if (episode == 1)
+                if (episode == 25)
                 {
-                    if (t == 0) first_target_speed = target_speed;
-                    t_first.push_back((double)t);
-                    x_target_first.push_back((double)target_speed);
-                    x_current_first.push_back((double)current_s);
-                    x_accel_first.push_back((double)accel_output.item<float>());
+                    if (t == 0) target_speed_25 = target_speed;
+                    t_25.push_back((double)t);
+                    x_target_25.push_back((double)target_speed);
+                    x_current_25.push_back((double)current_s);
+                    x_accel_25.push_back((double)accel_output.item<float>());
                 }
 
-                if (episode == 150)
+                if (episode == 300)
                 {
-                    if (t == 0) last_target_speed = target_speed;
-                    t_last.push_back((double)t);
-                    x_target_last.push_back((double)target_speed);
-                    x_current_last.push_back((double)current_s);
-                    x_accel_last.push_back((double)accel_output.item<float>());
+                    if (t == 0) target_speed_300 = target_speed;
+                    t_300.push_back((double)t);
+                    x_target_300.push_back((double)target_speed);
+                    x_current_300.push_back((double)current_s);
+                    x_accel_300.push_back((double)accel_output.item<float>());
                 }
 
                 if (episode % 20 == 0 && t % 100 == 0)
@@ -207,10 +209,10 @@ extern "C" SPEED_TRAINER_EXPORT int run_training(
                 }
             }
 
-            if (episode == 1)
+            if (episode == 25)
             {
-                save_model(model, output_path / "model_episode1.pt");
-                emit_log(log_callback, user_data, "Episode 1 모델 저장 완료");
+                save_model(model, output_path / "model_episode25.pt");
+                emit_log(log_callback, user_data, "Episode 25 모델 저장 완료");
             }
             if (episode == 75)
             {
@@ -222,15 +224,20 @@ extern "C" SPEED_TRAINER_EXPORT int run_training(
                 save_model(model, output_path / "model_episode150.pt");
                 emit_log(log_callback, user_data, "Episode 150 모델 저장 완료");
             }
+            if (episode == 300)
+            {
+                save_model(model, output_path / "model_episode300.pt");
+                emit_log(log_callback, user_data, "Episode 300 모델 저장 완료");
+            }
         }
 
-        write_episode_csv(output_path / "episode1.csv", t_first, x_target_first, x_current_first, x_accel_first);
-        write_episode_csv(output_path / "episode150.csv", t_last, x_target_last, x_current_last, x_accel_last);
+        write_episode_csv(output_path / "episode25.csv", t_25, x_target_25, x_current_25, x_accel_25);
+        write_episode_csv(output_path / "episode300.csv", t_300, x_target_300, x_current_300, x_accel_300);
 
         std::ostringstream summary;
         summary << "--- Training Finished ---\n"
-                << "First target speed: " << first_target_speed
-                << " | Last target speed: " << last_target_speed;
+                << "Episode 25 target speed: " << target_speed_25
+                << " | Episode 300 target speed: " << target_speed_300;
         emit_log(log_callback, user_data, summary.str());
         return 0;
     }
@@ -247,25 +254,28 @@ extern "C" SPEED_TRAINER_EXPORT int run_training(
 }
 
 extern "C" SPEED_TRAINER_EXPORT int load_saved_models(
-    const char *first_model_path,
-    const char *middle_model_path,
-    const char *last_model_path,
+    const char *model_25_path,
+    const char *model_75_path,
+    const char *model_150_path,
+    const char *model_300_path,
     char *error_buffer,
     size_t error_capacity) noexcept
 {
     try
     {
-        if (!first_model_path || !middle_model_path || !last_model_path)
+        if (!model_25_path || !model_75_path || !model_150_path || !model_300_path)
             throw std::invalid_argument("Model path is null.");
 
-        auto first = load_model(std::filesystem::u8path(first_model_path));
-        auto middle = load_model(std::filesystem::u8path(middle_model_path));
-        auto last = load_model(std::filesystem::u8path(last_model_path));
+        auto loaded_25 = load_model(std::filesystem::u8path(model_25_path));
+        auto loaded_75 = load_model(std::filesystem::u8path(model_75_path));
+        auto loaded_150 = load_model(std::filesystem::u8path(model_150_path));
+        auto loaded_300 = load_model(std::filesystem::u8path(model_300_path));
         {
             std::lock_guard<std::mutex> lock(saved_models_mutex);
-            first_saved_model = std::move(first);
-            middle_saved_model = std::move(middle);
-            last_saved_model = std::move(last);
+            model_25 = std::move(loaded_25);
+            model_75 = std::move(loaded_75);
+            model_150 = std::move(loaded_150);
+            model_300 = std::move(loaded_300);
         }
         return 0;
     }
@@ -281,50 +291,46 @@ extern "C" SPEED_TRAINER_EXPORT int load_saved_models(
     }
 }
 
-extern "C" SPEED_TRAINER_EXPORT int run_model_inference(
-    int model_number,
+extern "C" SPEED_TRAINER_EXPORT int run_saved_models_step(
     float target_speed,
     float *current_speeds,
     float *accelerations,
-    size_t sample_count,
+    size_t model_count,
     char *error_buffer,
     size_t error_capacity) noexcept
 {
     try
     {
-        if (model_number != 1 && model_number != 75 && model_number != 150)
-            throw std::invalid_argument("Model number must be 1, 75, or 150.");
         if (!std::isfinite(target_speed) || target_speed < 0.0f || target_speed > 180.0f)
             throw std::invalid_argument("Target speed must be between 0 and 180 km/h.");
-        if (!current_speeds || !accelerations || sample_count == 0)
-            throw std::invalid_argument("Inference output buffer is invalid.");
+        if (!current_speeds || !accelerations || model_count != 4)
+            throw std::invalid_argument("Live inference requires four model buffers.");
 
-        std::shared_ptr<SpeedController> model;
+        std::array<std::shared_ptr<SpeedController>, 4> models;
         {
             std::lock_guard<std::mutex> lock(saved_models_mutex);
-            if (model_number == 1)
-                model = first_saved_model;
-            else if (model_number == 75)
-                model = middle_saved_model;
-            else
-                model = last_saved_model;
+            models = {model_25, model_75, model_150, model_300};
         }
-        if (!model)
-            throw std::runtime_error("Saved models have not been loaded.");
 
         torch::NoGradGuard no_grad;
-        VehicleTensor car;
         const auto normalized_target = target_speed / 180.0f;
-        for (size_t step = 0; step < sample_count; ++step)
+        for (size_t index = 0; index < models.size(); ++index)
         {
+            if (!models[index])
+                throw std::runtime_error("Saved models have not been loaded.");
+            if (!std::isfinite(current_speeds[index]) || current_speeds[index] < 0.0f || current_speeds[index] > 180.0f)
+                throw std::invalid_argument("Current speed must be between 0 and 180 km/h.");
+
             auto state = torch::tensor(
-                             {normalized_target, car.speed.item<float>() / 180.0f},
+                             {normalized_target, current_speeds[index] / 180.0f},
                              torch::kFloat32)
                              .view({1, 2});
-            auto acceleration = model->forward(state);
+            auto acceleration = models[index]->forward(state);
+            VehicleTensor car;
+            car.speed = torch::tensor({current_speeds[index]}, torch::kFloat32);
             auto next_speed = car.update(acceleration);
-            current_speeds[step] = next_speed.item<float>();
-            accelerations[step] = acceleration.item<float>();
+            current_speeds[index] = next_speed.item<float>();
+            accelerations[index] = acceleration.item<float>();
         }
         return 0;
     }

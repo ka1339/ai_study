@@ -8,9 +8,12 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::thread;
+use std::time::{Duration, Instant};
 
-const EPISODES: [(usize, &str); 2] = [(1, "episode1.csv"), (150, "episode150.csv")];
-const INFERENCE_STEPS: usize = 300;
+const EPISODES: [(usize, &str); 2] = [(25, "episode25.csv"), (300, "episode300.csv")];
+const MODEL_EPISODES: [usize; 4] = [25, 75, 150, 300];
+const LIVE_UPDATE_INTERVAL: Duration = Duration::from_millis(100);
+const MAX_LIVE_SAMPLES: usize = 300;
 
 #[derive(Clone)]
 struct Sample {
@@ -28,6 +31,31 @@ struct Episode {
 struct ModelResponse {
     current_speeds: Vec<f32>,
     accelerations: Vec<f32>,
+    steps_elapsed: usize,
+}
+
+impl ModelResponse {
+    fn reset() -> Self {
+        Self {
+            current_speeds: vec![0.0],
+            accelerations: vec![0.0],
+            steps_elapsed: 0,
+        }
+    }
+
+    fn append(&mut self, current_speed: f32, acceleration: f32) {
+        self.current_speeds.push(current_speed);
+        self.accelerations.push(acceleration);
+        self.steps_elapsed += 1;
+        if self.current_speeds.len() > MAX_LIVE_SAMPLES {
+            self.current_speeds.remove(0);
+            self.accelerations.remove(0);
+        }
+    }
+
+    fn current_speed(&self) -> f32 {
+        self.current_speeds.last().copied().unwrap_or(0.0)
+    }
 }
 
 enum TrainingEvent {
@@ -46,9 +74,8 @@ struct TrainingApp {
     font_warning: Option<String>,
     target_speed: f32,
     models_loaded: bool,
-    first_model_response: Option<ModelResponse>,
-    middle_model_response: Option<ModelResponse>,
-    last_model_response: Option<ModelResponse>,
+    model_responses: Vec<(usize, ModelResponse)>,
+    last_live_update: Instant,
 }
 
 impl TrainingApp {
@@ -69,13 +96,12 @@ impl TrainingApp {
             font_warning: None,
             target_speed: 80.0,
             models_loaded: false,
-            first_model_response: None,
-            middle_model_response: None,
-            last_model_response: None,
+            model_responses: Vec::new(),
+            last_live_update: Instant::now(),
         };
         app.reload_results();
         if app.load_saved_models().is_ok() {
-            app.update_model_responses();
+            app.reset_model_responses();
         }
         app.start_training();
         app
@@ -96,41 +122,37 @@ impl TrainingApp {
 
     fn load_saved_models(&mut self) -> Result<(), String> {
         let library_path = self.library_path();
-        let first_model_path = self.model_path(1);
-        let middle_model_path = self.model_path(75);
-        let last_model_path = self.model_path(150);
-        load_saved_models(
-            &library_path,
-            &first_model_path,
-            &middle_model_path,
-            &last_model_path,
-        )?;
+        let model_paths = MODEL_EPISODES.map(|episode| self.model_path(episode));
+        load_saved_models(&library_path, &model_paths)?;
         self.models_loaded = true;
         Ok(())
     }
 
-    fn update_model_responses(&mut self) {
+    fn reset_model_responses(&mut self) {
         if !self.models_loaded {
             return;
         }
-        let library_path = self.library_path();
-        let first = run_model_inference(&library_path, 1, self.target_speed);
-        let middle = run_model_inference(&library_path, 75, self.target_speed);
-        let last = run_model_inference(&library_path, 150, self.target_speed);
-        match (first, middle, last) {
-            (Ok(first), Ok(middle), Ok(last)) => {
-                self.first_model_response = Some(first);
-                self.middle_model_response = Some(middle);
-                self.last_model_response = Some(last);
-            }
-            (first, middle, last) => {
-                self.status = first
-                    .err()
-                    .or_else(|| middle.err())
-                    .or_else(|| last.err())
-                    .unwrap_or_else(|| "모델 추론에 실패했습니다.".to_owned());
-            }
+        self.model_responses = MODEL_EPISODES
+            .iter()
+            .map(|episode| (*episode, ModelResponse::reset()))
+            .collect();
+        self.last_live_update = Instant::now();
+    }
+
+    fn advance_model_responses(&mut self) -> Result<(), String> {
+        if !self.models_loaded {
+            return Ok(());
         }
+        let library_path = self.library_path();
+        let current_speeds =
+            std::array::from_fn(|index| self.model_responses[index].1.current_speed());
+        let (next_speeds, accelerations) =
+            run_saved_models_step_from_speeds(&library_path, self.target_speed, current_speeds)?;
+        for (index, (_, response)) in self.model_responses.iter_mut().enumerate() {
+            response.append(next_speeds[index], accelerations[index]);
+        }
+        self.last_live_update = Instant::now();
+        Ok(())
     }
 
     fn reload_results(&mut self) {
@@ -208,8 +230,8 @@ impl TrainingApp {
                             self.reload_results();
                             match self.load_saved_models() {
                                 Ok(()) => {
-                                    self.update_model_responses();
-                                    self.status = "학습 완료: 첫 번째/마지막 모델을 저장하고 그래프를 갱신했습니다.".to_owned();
+                                    self.reset_model_responses();
+                                    self.status = "300회 학습 완료: 25·75·150·300회차 모델을 저장하고 그래프를 갱신했습니다.".to_owned();
                                 }
                                 Err(error) => {
                                     self.status = format!("학습은 완료했지만 저장된 모델을 불러오지 못했습니다: {error}");
@@ -238,10 +260,16 @@ type RunTraining = unsafe extern "C" fn(
     *mut c_char,
     usize,
 ) -> i32;
-type LoadSavedModels =
-    unsafe extern "C" fn(*const c_char, *const c_char, *const c_char, *mut c_char, usize) -> i32;
-type RunModelInference =
-    unsafe extern "C" fn(i32, f32, *mut f32, *mut f32, usize, *mut c_char, usize) -> i32;
+type LoadSavedModels = unsafe extern "C" fn(
+    *const c_char,
+    *const c_char,
+    *const c_char,
+    *const c_char,
+    *mut c_char,
+    usize,
+) -> i32;
+type RunSavedModelsStep =
+    unsafe extern "C" fn(f32, *mut f32, *mut f32, usize, *mut c_char, usize) -> i32;
 
 #[cfg(windows)]
 type TrainerLibrary = libloading::os::windows::Library;
@@ -328,13 +356,8 @@ fn path_to_c_string(path: &Path) -> Result<CString, String> {
         .map_err(|error| format!("파일 경로를 C++에 전달할 수 없습니다: {error}"))
 }
 
-fn load_saved_models(
-    library_path: &Path,
-    first_model_path: &Path,
-    middle_model_path: &Path,
-    last_model_path: &Path,
-) -> Result<(), String> {
-    if !first_model_path.is_file() || !middle_model_path.is_file() || !last_model_path.is_file() {
+fn load_saved_models(library_path: &Path, model_paths: &[PathBuf; 4]) -> Result<(), String> {
+    if model_paths.iter().any(|path| !path.is_file()) {
         return Err("저장된 모델이 없습니다.".to_owned());
     }
 
@@ -350,15 +373,17 @@ fn load_saved_models(
         .map_err(|error| format!("모델 로드 함수 연결 실패: {error}"))?
     };
 
-    let first_path = path_to_c_string(first_model_path)?;
-    let middle_path = path_to_c_string(middle_model_path)?;
-    let last_path = path_to_c_string(last_model_path)?;
+    let paths = model_paths
+        .iter()
+        .map(|path| path_to_c_string(path))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut error_buffer = vec![0_i8; 2048];
     let result = unsafe {
         load_models(
-            first_path.as_ptr(),
-            middle_path.as_ptr(),
-            last_path.as_ptr(),
+            paths[0].as_ptr(),
+            paths[1].as_ptr(),
+            paths[2].as_ptr(),
+            paths[3].as_ptr(),
             error_buffer.as_mut_ptr(),
             error_buffer.len(),
         )
@@ -378,35 +403,31 @@ fn read_ffi_error(error_buffer: &[i8], result: i32) -> String {
     }
 }
 
-fn run_model_inference(
+fn run_saved_models_step_from_speeds(
     library_path: &Path,
-    model_number: i32,
     target_speed: f32,
-) -> Result<ModelResponse, String> {
-    let infer = {
+    mut current_speeds: [f32; 4],
+) -> Result<([f32; 4], [f32; 4]), String> {
+    let step = {
         let library = load_trainer_library(library_path)?;
         unsafe {
             library
                 .as_ref()
                 .expect("trainer library initialized")
-                .get::<RunModelInference>(b"run_model_inference\0")
+                .get::<RunSavedModelsStep>(b"run_saved_models_step\0")
                 .map(|symbol| *symbol)
         }
-        .map_err(|error| format!("모델 추론 함수 연결 실패: {error}"))?
+        .map_err(|error| format!("실시간 추론 함수 연결 실패: {error}"))?
     };
 
-    let mut response = ModelResponse {
-        current_speeds: vec![0.0; INFERENCE_STEPS],
-        accelerations: vec![0.0; INFERENCE_STEPS],
-    };
+    let mut accelerations = [0.0; 4];
     let mut error_buffer = vec![0_i8; 2048];
     let result = unsafe {
-        infer(
-            model_number,
+        step(
             target_speed,
-            response.current_speeds.as_mut_ptr(),
-            response.accelerations.as_mut_ptr(),
-            INFERENCE_STEPS,
+            current_speeds.as_mut_ptr(),
+            accelerations.as_mut_ptr(),
+            current_speeds.len(),
             error_buffer.as_mut_ptr(),
             error_buffer.len(),
         )
@@ -414,7 +435,7 @@ fn run_model_inference(
     if result != 0 {
         return Err(read_ffi_error(&error_buffer, result));
     }
-    Ok(response)
+    Ok((current_speeds, accelerations))
 }
 
 extern "C" fn on_training_log(message: *const c_char, user_data: *mut c_void) {
@@ -431,8 +452,14 @@ extern "C" fn on_training_log(message: *const c_char, user_data: *mut c_void) {
 impl eframe::App for TrainingApp {
     fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_training();
-        if self.training {
-            context.request_repaint_after(std::time::Duration::from_millis(100));
+        if self.models_loaded && self.last_live_update.elapsed() >= LIVE_UPDATE_INTERVAL {
+            if let Err(error) = self.advance_model_responses() {
+                self.status = format!("실시간 모델 추론 실패: {error}");
+                self.last_live_update = Instant::now();
+            }
+        }
+        if self.training || self.models_loaded {
+            context.request_repaint_after(Duration::from_millis(16));
         }
 
         egui::CentralPanel::default().show(context, |ui| {
@@ -463,33 +490,22 @@ impl eframe::App for TrainingApp {
                 )
                 .changed();
             if target_changed {
-                self.update_model_responses();
+                self.status = format!(
+                    "목표 속도를 {:.0} km/h로 변경했습니다. 현재 상태에서 제어를 이어갑니다.",
+                    self.target_speed
+                );
             }
 
-            if let (Some(first), Some(middle), Some(last)) = (
-                &self.first_model_response,
-                &self.middle_model_response,
-                &self.last_model_response,
-            ) {
-                ui.columns(3, |columns| {
-                    draw_inference_chart(
-                        &mut columns[0],
-                        "1회차 학습 모델",
-                        first,
-                        self.target_speed,
-                    );
-                    draw_inference_chart(
-                        &mut columns[1],
-                        "75회차 학습 모델",
-                        middle,
-                        self.target_speed,
-                    );
-                    draw_inference_chart(
-                        &mut columns[2],
-                        "마지막 학습 모델",
-                        last,
-                        self.target_speed,
-                    );
+            if !self.model_responses.is_empty() {
+                ui.columns(self.model_responses.len(), |columns| {
+                    for (index, (episode, response)) in self.model_responses.iter().enumerate() {
+                        draw_inference_chart(
+                            &mut columns[index],
+                            &format!("{episode}회차 학습 모델"),
+                            response,
+                            self.target_speed,
+                        );
+                    }
                 });
             } else if !self.training {
                 ui.label("모델을 준비하는 중입니다. 학습 완료 후 목표 속도에 따른 그래프가 표시됩니다.");
@@ -678,7 +694,10 @@ fn draw_inference_chart(
     }
 
     if let Some(final_speed) = response.current_speeds.last() {
-        ui.label(format!("최종 출력 속도: {final_speed:.1} km/h"));
+        ui.label(format!(
+            "현재 출력 속도: {final_speed:.1} km/h  |  진행: {:.1}초",
+            response.steps_elapsed as f32 * LIVE_UPDATE_INTERVAL.as_secs_f32()
+        ));
     }
 }
 
@@ -916,36 +935,51 @@ mod tests {
             TrainingEvent::Progress(message) if message.contains("Training Finished")
         )));
         assert_eq!(
-            fs::read_to_string(output_dir.join("episode1.csv"))
+            fs::read_to_string(output_dir.join("episode25.csv"))
                 .unwrap()
                 .lines()
                 .count(),
             301
         );
-        assert!(output_dir.join("model_episode1.pt").is_file());
+        assert_eq!(
+            fs::read_to_string(output_dir.join("episode300.csv"))
+                .unwrap()
+                .lines()
+                .count(),
+            301
+        );
+        assert!(output_dir.join("model_episode25.pt").is_file());
         assert!(output_dir.join("model_episode75.pt").is_file());
         assert!(output_dir.join("model_episode150.pt").is_file());
-        load_saved_models(
-            &library_path,
-            &output_dir.join("model_episode1.pt"),
-            &output_dir.join("model_episode75.pt"),
-            &output_dir.join("model_episode150.pt"),
-        )
-        .unwrap();
-        for model_number in [1, 75, 150] {
-            let response = run_model_inference(&library_path, model_number, 80.0).unwrap();
-            assert_eq!(response.current_speeds.len(), INFERENCE_STEPS);
-            assert_eq!(response.accelerations.len(), INFERENCE_STEPS);
-            assert!(response
-                .current_speeds
+        assert!(output_dir.join("model_episode300.pt").is_file());
+        let model_paths =
+            MODEL_EPISODES.map(|episode| output_dir.join(format!("model_episode{episode}.pt")));
+        load_saved_models(&library_path, &model_paths).unwrap();
+        let mut current_speeds = [0.0; 4];
+        for _ in 0..5 {
+            let (next_speeds, accelerations) =
+                run_saved_models_step_from_speeds(&library_path, 80.0, current_speeds).unwrap();
+            assert!(next_speeds
                 .iter()
                 .all(|speed| { speed.is_finite() && (0.0..=180.0).contains(speed) }));
-            assert!(response
-                .accelerations
+            assert!(accelerations
                 .iter()
                 .all(|acceleration| acceleration.is_finite()));
+            current_speeds = next_speeds;
         }
         fs::remove_dir_all(output_dir).unwrap();
+    }
+
+    #[test]
+    fn keeps_only_the_latest_live_samples() {
+        let mut response = ModelResponse::reset();
+        for step in 0..=MAX_LIVE_SAMPLES {
+            response.append(step as f32, step as f32);
+        }
+
+        assert_eq!(response.steps_elapsed, MAX_LIVE_SAMPLES + 1);
+        assert_eq!(response.current_speeds.len(), MAX_LIVE_SAMPLES);
+        assert_eq!(response.current_speed(), MAX_LIVE_SAMPLES as f32);
     }
 
     #[test]
