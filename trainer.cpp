@@ -55,24 +55,47 @@ static void write_episode_csv(const std::filesystem::path &path,
         throw std::runtime_error("Could not write output file: " + path.string());
 }
 
+struct VehicleProfile
+{
+    const char *name;
+    const char *model_key;
+    const char *result_filename;
+    float max_speed;
+    float engine_force;
+    float rolling_resistance;
+    float air_resistance;
+};
+
+static constexpr std::array<VehicleProfile, 3> vehicle_profiles{{
+    {"경차", "compact", "compact_episode300.csv", 150.0f, 0.025f, 0.010f, 0.00008f},
+    {"트럭", "truck", "truck_episode300.csv", 130.0f, 0.030f, 0.016f, 0.00006f},
+    {"스포츠카", "sports", "sports_episode300.csv", 240.0f, 0.045f, 0.008f, 0.000035f},
+}};
+
+static constexpr size_t training_stages = 4;
+static constexpr size_t trained_model_count = vehicle_profiles.size() * training_stages;
+
 struct VehicleTensor
 {
-    torch::Tensor speed = torch::zeros({1});
-    const float max_speed = 180.0f;
-    const float air_resistance = 0.0001f;
-    const float rolling_resistance = 0.01f;
+    explicit VehicleTensor(const VehicleProfile &vehicle)
+        : profile(vehicle), speed(torch::zeros({1}))
+    {
+    }
+
+    const VehicleProfile &profile;
+    torch::Tensor speed;
 
     torch::Tensor update(torch::Tensor accel_input)
     {
+        auto engine_force = accel_input * profile.engine_force;
 
-        auto engine_force = accel_input * 0.02f;
-
-        auto drag = (speed * rolling_resistance) + (speed * speed * air_resistance);
+        auto drag = (speed * profile.rolling_resistance) +
+                    (speed * speed * profile.air_resistance);
 
         auto acceleration = engine_force - drag;
         auto next_speed = speed + acceleration;
 
-        next_speed = torch::clamp(next_speed, 0.0f, max_speed);
+        next_speed = torch::clamp(next_speed, 0.0f, profile.max_speed);
         speed = next_speed.detach();
         return next_speed;
     }
@@ -101,10 +124,7 @@ struct SpeedController : torch::nn::Module
 };
 
 static std::mutex saved_models_mutex;
-static std::shared_ptr<SpeedController> model_25;
-static std::shared_ptr<SpeedController> model_75;
-static std::shared_ptr<SpeedController> model_150;
-static std::shared_ptr<SpeedController> model_300;
+static std::array<std::shared_ptr<SpeedController>, trained_model_count> saved_models;
 
 static void save_model(const std::shared_ptr<SpeedController> &model, const std::filesystem::path &path)
 {
@@ -138,107 +158,84 @@ extern "C" SPEED_TRAINER_EXPORT int run_training(
         const auto output_path = std::filesystem::u8path(output_directory);
         std::filesystem::create_directories(output_path);
 
-        auto model = std::make_shared<SpeedController>();
-
-        torch::optim::Adam optimizer(model->parameters(), torch::optim::AdamOptions(0.002));
-
-        VehicleTensor my_car;
-
-        float target_speed_25 = 0.0f;
-        float target_speed_300 = 0.0f;
-
-        // Capture the selected training episodes for the Rust GUI.
-        std::vector<double> t_25, x_target_25, x_current_25, x_accel_25;
-        std::vector<double> t_300, x_target_300, x_current_300, x_accel_300;
-
-        emit_log(log_callback, user_data, "--- AI Speed Control: Learning Smooth Throttle ---");
-
-        for (int episode = 1; episode <= 300; ++episode)
+        for (const auto &profile : vehicle_profiles)
         {
-            float target_speed = (float)(rand() % 80 + 40);
-            my_car.reset();
+            auto model = std::make_shared<SpeedController>();
+            torch::optim::Adam optimizer(model->parameters(), torch::optim::AdamOptions(0.002));
+            VehicleTensor car(profile);
+            std::vector<double> times, target_speeds, current_speeds, accelerations;
+            std::ostringstream start_message;
+            start_message << "--- " << profile.name << " 차량 학습 시작 ---";
+            emit_log(log_callback, user_data, start_message.str());
 
-            for (int t = 0; t < 300; ++t)
+            for (int episode = 1; episode <= 300; ++episode)
             {
-                optimizer.zero_grad();
+                const int target_range = static_cast<int>(profile.max_speed * 0.8f) - 39;
+                const float target_speed = static_cast<float>(rand() % target_range + 40);
+                car.reset();
 
-                float current_s = my_car.speed.item<float>();
-
-                auto state = torch::tensor({target_speed / 180.f, current_s / 180.f},
-                                           torch::kFloat32)
-                                 .view({1, 2});
-
-                auto accel_output = model->forward(state);
-
-                auto next_speed = my_car.update(accel_output);
-
-                auto loss = torch::mse_loss(next_speed / 180.0f,
-                                            torch::tensor({target_speed / 180.0f}));
-
-                loss.backward();
-                optimizer.step();
-
-                if (episode == 25)
+                for (int t = 0; t < 300; ++t)
                 {
-                    if (t == 0) target_speed_25 = target_speed;
-                    t_25.push_back((double)t);
-                    x_target_25.push_back((double)target_speed);
-                    x_current_25.push_back((double)current_s);
-                    x_accel_25.push_back((double)accel_output.item<float>());
+                    optimizer.zero_grad();
+
+                    const float current_speed = car.speed.item<float>();
+                    auto state = torch::tensor(
+                                     {target_speed / profile.max_speed,
+                                      current_speed / profile.max_speed},
+                                     torch::kFloat32)
+                                     .view({1, 2});
+
+                    auto accel_output = model->forward(state);
+                    auto next_speed = car.update(accel_output);
+                    auto normalized_target = torch::tensor(
+                        {target_speed / profile.max_speed}, torch::kFloat32);
+                    auto loss = torch::mse_loss(next_speed / profile.max_speed, normalized_target);
+                    loss.backward();
+                    optimizer.step();
+
+                    if (episode == 300)
+                    {
+                        times.push_back(static_cast<double>(t));
+                        target_speeds.push_back(static_cast<double>(target_speed));
+                        current_speeds.push_back(static_cast<double>(current_speed));
+                        accelerations.push_back(static_cast<double>(accel_output.item<float>()));
+                    }
+
+                    if (episode % 20 == 0 && t % 100 == 0)
+                    {
+                        std::ostringstream progress;
+                        progress << profile.name << " | Ep: " << std::setw(3) << episode
+                                 << " | Step: " << std::setw(3) << t
+                                 << " | Tgt: " << std::setw(3) << (int)target_speed
+                                 << " | Spd: " << std::fixed << std::setprecision(1)
+                                 << std::setw(5) << current_speed
+                                 << " | Accel: " << std::setprecision(2) << std::setw(6)
+                                 << accel_output.item<float>() << "%";
+                        emit_log(log_callback, user_data, progress.str());
+                    }
                 }
 
-                if (episode == 300)
+                if (episode % 75 == 0)
                 {
-                    if (t == 0) target_speed_300 = target_speed;
-                    t_300.push_back((double)t);
-                    x_target_300.push_back((double)target_speed);
-                    x_current_300.push_back((double)current_s);
-                    x_accel_300.push_back((double)accel_output.item<float>());
-                }
-
-                if (episode % 20 == 0 && t % 100 == 0)
-                {
-                    std::ostringstream progress;
-                    progress << "Ep: " << std::setw(3) << episode
-                             << " | Step: " << std::setw(3) << t
-                             << " | Tgt: " << std::setw(3) << (int)target_speed
-                             << " | Spd: " << std::fixed << std::setprecision(1) << std::setw(5) << current_s
-                             << " | Accel: " << std::setprecision(2) << std::setw(6)
-                             << accel_output.item<float>() << "%";
-                    emit_log(log_callback, user_data, progress.str());
+                    const auto model_filename =
+                        std::string("model_") + profile.model_key + "_episode" +
+                        std::to_string(episode) + ".pt";
+                    save_model(model, output_path / model_filename);
+                    std::ostringstream checkpoint_message;
+                    checkpoint_message << profile.name << " " << episode
+                                       << "회차 체크포인트 저장 완료";
+                    emit_log(log_callback, user_data, checkpoint_message.str());
                 }
             }
 
-            if (episode == 25)
-            {
-                save_model(model, output_path / "model_episode25.pt");
-                emit_log(log_callback, user_data, "Episode 25 모델 저장 완료");
-            }
-            if (episode == 75)
-            {
-                save_model(model, output_path / "model_episode75.pt");
-                emit_log(log_callback, user_data, "Episode 75 모델 저장 완료");
-            }
-            if (episode == 150)
-            {
-                save_model(model, output_path / "model_episode150.pt");
-                emit_log(log_callback, user_data, "Episode 150 모델 저장 완료");
-            }
-            if (episode == 300)
-            {
-                save_model(model, output_path / "model_episode300.pt");
-                emit_log(log_callback, user_data, "Episode 300 모델 저장 완료");
-            }
+            write_episode_csv(output_path / profile.result_filename,
+                              times, target_speeds, current_speeds, accelerations);
+            std::ostringstream saved_message;
+            saved_message << profile.name << " 모델 및 300회차 학습 결과 저장 완료";
+            emit_log(log_callback, user_data, saved_message.str());
         }
 
-        write_episode_csv(output_path / "episode25.csv", t_25, x_target_25, x_current_25, x_accel_25);
-        write_episode_csv(output_path / "episode300.csv", t_300, x_target_300, x_current_300, x_accel_300);
-
-        std::ostringstream summary;
-        summary << "--- Training Finished ---\n"
-                << "Episode 25 target speed: " << target_speed_25
-                << " | Episode 300 target speed: " << target_speed_300;
-        emit_log(log_callback, user_data, summary.str());
+        emit_log(log_callback, user_data, "--- All three vehicle models trained ---");
         return 0;
     }
     catch (const std::exception &e)
@@ -254,28 +251,26 @@ extern "C" SPEED_TRAINER_EXPORT int run_training(
 }
 
 extern "C" SPEED_TRAINER_EXPORT int load_saved_models(
-    const char *model_25_path,
-    const char *model_75_path,
-    const char *model_150_path,
-    const char *model_300_path,
+    const char *const *model_paths,
+    size_t model_count,
     char *error_buffer,
     size_t error_capacity) noexcept
 {
     try
     {
-        if (!model_25_path || !model_75_path || !model_150_path || !model_300_path)
-            throw std::invalid_argument("Model path is null.");
+        if (!model_paths || model_count != trained_model_count)
+            throw std::invalid_argument("Loading requires all vehicle-stage model paths.");
 
-        auto loaded_25 = load_model(std::filesystem::u8path(model_25_path));
-        auto loaded_75 = load_model(std::filesystem::u8path(model_75_path));
-        auto loaded_150 = load_model(std::filesystem::u8path(model_150_path));
-        auto loaded_300 = load_model(std::filesystem::u8path(model_300_path));
+        std::array<std::shared_ptr<SpeedController>, trained_model_count> loaded_models;
+        for (size_t index = 0; index < trained_model_count; ++index)
+        {
+            if (!model_paths[index])
+                throw std::invalid_argument("Model path is null.");
+            loaded_models[index] = load_model(std::filesystem::u8path(model_paths[index]));
+        }
         {
             std::lock_guard<std::mutex> lock(saved_models_mutex);
-            model_25 = std::move(loaded_25);
-            model_75 = std::move(loaded_75);
-            model_150 = std::move(loaded_150);
-            model_300 = std::move(loaded_300);
+            saved_models = std::move(loaded_models);
         }
         return 0;
     }
@@ -301,32 +296,35 @@ extern "C" SPEED_TRAINER_EXPORT int run_saved_models_step(
 {
     try
     {
-        if (!std::isfinite(target_speed) || target_speed < 0.0f || target_speed > 180.0f)
-            throw std::invalid_argument("Target speed must be between 0 and 180 km/h.");
-        if (!current_speeds || !accelerations || model_count != 4)
-            throw std::invalid_argument("Live inference requires four model buffers.");
+        if (!std::isfinite(target_speed) || target_speed < 0.0f || target_speed > 240.0f)
+            throw std::invalid_argument("Target speed must be between 0 and 240 km/h.");
+        if (!current_speeds || !accelerations || model_count != trained_model_count)
+            throw std::invalid_argument("Live inference requires all vehicle-stage model buffers.");
 
-        std::array<std::shared_ptr<SpeedController>, 4> models;
+        std::array<std::shared_ptr<SpeedController>, trained_model_count> models;
         {
             std::lock_guard<std::mutex> lock(saved_models_mutex);
-            models = {model_25, model_75, model_150, model_300};
+            models = saved_models;
         }
 
         torch::NoGradGuard no_grad;
-        const auto normalized_target = target_speed / 180.0f;
         for (size_t index = 0; index < models.size(); ++index)
         {
             if (!models[index])
                 throw std::runtime_error("Saved models have not been loaded.");
-            if (!std::isfinite(current_speeds[index]) || current_speeds[index] < 0.0f || current_speeds[index] > 180.0f)
-                throw std::invalid_argument("Current speed must be between 0 and 180 km/h.");
+            const auto vehicle_index = index / training_stages;
+            const auto &profile = vehicle_profiles[vehicle_index];
+            if (!std::isfinite(current_speeds[index]) || current_speeds[index] < 0.0f ||
+                current_speeds[index] > profile.max_speed)
+                throw std::invalid_argument("Current speed is outside the vehicle's speed range.");
 
             auto state = torch::tensor(
-                             {normalized_target, current_speeds[index] / 180.0f},
+                             {target_speed / profile.max_speed,
+                              current_speeds[index] / profile.max_speed},
                              torch::kFloat32)
                              .view({1, 2});
             auto acceleration = models[index]->forward(state);
-            VehicleTensor car;
+            VehicleTensor car(profile);
             car.speed = torch::tensor({current_speeds[index]}, torch::kFloat32);
             auto next_speed = car.update(acceleration);
             current_speeds[index] = next_speed.item<float>();
