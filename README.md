@@ -2,9 +2,10 @@
 
 The C++ library uses LibTorch to train separate speed-control neural networks
 for a compact car, a truck, and a sports car. Each vehicle has different
-maximum-speed, engine, and resistance characteristics. Rust calls the library
-through its C ABI, and the desktop GUI compares four training checkpoints for
-each vehicle in live charts and displays the final training episode.
+maximum-speed, engine, braking, and resistance characteristics. Rust calls the
+library through its C ABI, and the desktop GUI compares four training
+checkpoints for each vehicle in live charts and displays the final training
+episode.
 
 ## Run
 
@@ -15,12 +16,14 @@ cargo run --manifest-path gui/Cargo.toml
 Cargo runs `gui/build.rs`, which configures CMake and builds the C++ shared
 library before starting the GUI. The GUI trains each vehicle for 300 episodes
 and saves checkpoints after episodes 75, 150, 225, and 300, plus the final
-episode CSV under `generated/`. The fixed-size charts use a 4-row × 3-column
-layout: one separate graph for each checkpoint (75, 150, 225, and 300 episodes)
-and vehicle. Each graph includes target speed, current speed, and acceleration
-input; all speed axes and the target-speed control use a shared 0–240 km/h
-range. Slower vehicles remain limited by their configured maximum speed. The
-simulations advance every 0.1 seconds.
+episode CSV under `generated/`. Each vehicle learns throttle and brake controls;
+training changes the target speed midway through episodes so the model learns
+to slow down as well as accelerate. The fixed-size charts use a 3-row ×
+4-column layout with one graph for each vehicle and checkpoint (75, 150, 225,
+and 300 episodes). Each graph includes target speed, current speed, throttle,
+and brake inputs. All speed axes and the target-speed control share a 0–240
+km/h range, while slower vehicles remain limited by their configured maximum
+speed. The simulations advance every 0.1 seconds.
 Complete stage data is loaded on startup without retraining. If training data
 already exists but stage checkpoints are missing, start training explicitly
 with the button. The window provides horizontal and vertical scrolling to

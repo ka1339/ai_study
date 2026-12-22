@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 const TRAINING_EPISODES: usize = 300;
 const TRAINING_STAGES: [usize; 4] = [75, 150, 225, 300];
 const SPEED_AXIS_MAX: f32 = 240.0;
+const BRAKE_MODEL_SUFFIX: &str = "_brake_v2";
 const VEHICLES: [VehicleInfo; 3] = [
     VehicleInfo {
         name: "경차",
@@ -51,7 +52,8 @@ struct Sample {
     time: f32,
     target_speed: f32,
     current_speed: f32,
-    acceleration: f32,
+    throttle: f32,
+    brake: f32,
 }
 
 struct Episode {
@@ -63,7 +65,8 @@ struct Episode {
 
 struct ModelResponse {
     current_speeds: Vec<f32>,
-    accelerations: Vec<f32>,
+    throttle_inputs: Vec<f32>,
+    brake_inputs: Vec<f32>,
     steps_elapsed: usize,
 }
 
@@ -71,18 +74,21 @@ impl ModelResponse {
     fn reset() -> Self {
         Self {
             current_speeds: vec![0.0],
-            accelerations: vec![0.0],
+            throttle_inputs: vec![0.0],
+            brake_inputs: vec![0.0],
             steps_elapsed: 0,
         }
     }
 
-    fn append(&mut self, current_speed: f32, acceleration: f32) {
+    fn append(&mut self, current_speed: f32, throttle: f32, brake: f32) {
         self.current_speeds.push(current_speed);
-        self.accelerations.push(acceleration);
+        self.throttle_inputs.push(throttle);
+        self.brake_inputs.push(brake);
         self.steps_elapsed += 1;
         if self.current_speeds.len() > MAX_LIVE_SAMPLES {
             self.current_speeds.remove(0);
-            self.accelerations.remove(0);
+            self.throttle_inputs.remove(0);
+            self.brake_inputs.remove(0);
         }
     }
 
@@ -159,9 +165,10 @@ impl TrainingApp {
     }
 
     fn model_path(&self, vehicle: &VehicleInfo, episode: usize) -> PathBuf {
-        self.project_dir
-            .join("generated")
-            .join(format!("model_{}_episode{episode}.pt", vehicle.model_key))
+        self.project_dir.join("generated").join(format!(
+            "model_{}{BRAKE_MODEL_SUFFIX}_episode{episode}.pt",
+            vehicle.model_key
+        ))
     }
 
     fn result_path(&self, vehicle: &VehicleInfo) -> PathBuf {
@@ -206,11 +213,15 @@ impl TrainingApp {
             self.model_responses[index / TRAINING_STAGES.len()][index % TRAINING_STAGES.len()]
                 .current_speed()
         });
-        let (next_speeds, accelerations) =
+        let (next_speeds, throttle_inputs, brake_inputs) =
             run_saved_models_step_from_speeds(&library_path, self.target_speed, current_speeds)?;
         for index in 0..MODEL_COUNT {
             self.model_responses[index / TRAINING_STAGES.len()][index % TRAINING_STAGES.len()]
-                .append(next_speeds[index], accelerations[index]);
+                .append(
+                    next_speeds[index],
+                    throttle_inputs[index],
+                    brake_inputs[index],
+                );
         }
         self.last_live_update = Instant::now();
         Ok(())
@@ -323,7 +334,7 @@ type RunTraining = unsafe extern "C" fn(
 ) -> i32;
 type LoadSavedModels = unsafe extern "C" fn(*const *const c_char, usize, *mut c_char, usize) -> i32;
 type RunSavedModelsStep =
-    unsafe extern "C" fn(f32, *mut f32, *mut f32, usize, *mut c_char, usize) -> i32;
+    unsafe extern "C" fn(f32, *mut f32, *mut f32, *mut f32, usize, *mut c_char, usize) -> i32;
 
 #[cfg(windows)]
 type TrainerLibrary = libloading::os::windows::Library;
@@ -463,7 +474,7 @@ fn run_saved_models_step_from_speeds(
     library_path: &Path,
     target_speed: f32,
     mut current_speeds: [f32; MODEL_COUNT],
-) -> Result<([f32; MODEL_COUNT], [f32; MODEL_COUNT]), String> {
+) -> Result<([f32; MODEL_COUNT], [f32; MODEL_COUNT], [f32; MODEL_COUNT]), String> {
     let step = {
         let library = load_trainer_library(library_path)?;
         unsafe {
@@ -476,13 +487,15 @@ fn run_saved_models_step_from_speeds(
         .map_err(|error| format!("실시간 추론 함수 연결 실패: {error}"))?
     };
 
-    let mut accelerations = [0.0; MODEL_COUNT];
+    let mut throttle_inputs = [0.0; MODEL_COUNT];
+    let mut brake_inputs = [0.0; MODEL_COUNT];
     let mut error_buffer = vec![0_i8; 2048];
     let result = unsafe {
         step(
             target_speed,
             current_speeds.as_mut_ptr(),
-            accelerations.as_mut_ptr(),
+            throttle_inputs.as_mut_ptr(),
+            brake_inputs.as_mut_ptr(),
             current_speeds.len(),
             error_buffer.as_mut_ptr(),
             error_buffer.len(),
@@ -491,7 +504,7 @@ fn run_saved_models_step_from_speeds(
     if result != 0 {
         return Err(read_ffi_error(&error_buffer, result));
     }
-    Ok((current_speeds, accelerations))
+    Ok((current_speeds, throttle_inputs, brake_inputs))
 }
 
 extern "C" fn on_training_log(message: *const c_char, user_data: *mut c_void) {
@@ -598,10 +611,11 @@ impl eframe::App for TrainingApp {
                     ));
                     if let Some(first) = episode.samples.first() {
                         ui.label(format!(
-                            "목표 속도: {:.1} km/h  |  마지막 측정 속도: {:.1} km/h  |  가속 입력: {:.1}%",
+                            "목표: {:.1} km/h | 현재: {:.1} km/h | 스로틀: {:.1}% | 브레이크: {:.1}%",
                             first.target_speed,
                             episode.samples.last().unwrap().current_speed,
-                            episode.samples.last().unwrap().acceleration
+                            episode.samples.last().unwrap().throttle,
+                            episode.samples.last().unwrap().brake
                         ));
                     }
                     draw_chart(ui, episode);
@@ -628,7 +642,7 @@ fn load_episode(
     let contents = fs::read_to_string(path)
         .map_err(|error| format!("{} 읽기 실패: {error}", path.display()))?;
     let mut lines = contents.lines();
-    if lines.next() != Some("time,target_speed,current_speed,accel") {
+    if lines.next() != Some("time,target_speed,current_speed,throttle,brake") {
         return Err(format!("{} CSV 헤더가 올바르지 않습니다.", path.display()));
     }
 
@@ -641,7 +655,7 @@ fn load_episode(
             .map_err(|error| {
                 format!("{}:{} 숫자 데이터 오류: {error}", path.display(), index + 2)
             })?;
-        if values.len() != 4 {
+        if values.len() != 5 {
             return Err(format!(
                 "{}:{} 열 개수가 올바르지 않습니다.",
                 path.display(),
@@ -652,7 +666,8 @@ fn load_episode(
             time: values[0],
             target_speed: values[1],
             current_speed: values[2],
-            acceleration: values[3],
+            throttle: values[3],
+            brake: values[4],
         });
     }
     if samples.is_empty() {
@@ -672,7 +687,10 @@ fn has_complete_training_data(generated_dir: &Path) -> bool {
         generated_dir.join(vehicle.result_file).is_file()
             && TRAINING_STAGES.iter().all(|episode| {
                 generated_dir
-                    .join(format!("model_{}_episode{episode}.pt", vehicle.model_key))
+                    .join(format!(
+                        "model_{}{BRAKE_MODEL_SUFFIX}_episode{episode}.pt",
+                        vehicle.model_key
+                    ))
                     .is_file()
             })
     })
@@ -683,8 +701,20 @@ fn has_existing_training_data(generated_dir: &Path) -> bool {
         generated_dir.join(vehicle.result_file).is_file()
             || TRAINING_STAGES.iter().any(|episode| {
                 generated_dir
-                    .join(format!("model_{}_episode{episode}.pt", vehicle.model_key))
+                    .join(format!(
+                        "model_{}{BRAKE_MODEL_SUFFIX}_episode{episode}.pt",
+                        vehicle.model_key
+                    ))
                     .is_file()
+                    || generated_dir
+                        .join(format!("model_{}_episode{episode}.pt", vehicle.model_key))
+                        .is_file()
+                    || generated_dir
+                        .join(format!(
+                            "model_{}_brake_episode{episode}.pt",
+                            vehicle.model_key
+                        ))
+                        .is_file()
             })
             || generated_dir
                 .join(format!("model_{}.pt", vehicle.model_key))
@@ -809,26 +839,37 @@ fn draw_inference_chart(
         speed_points,
         egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(31, 119, 180)),
     ));
-    let acceleration_points = response
-        .accelerations
+    let throttle_points = response
+        .throttle_inputs
         .iter()
         .enumerate()
-        .map(|(step, acceleration)| egui::pos2(x_at(step), acceleration_y(*acceleration)))
+        .map(|(step, throttle)| egui::pos2(x_at(step), acceleration_y(*throttle)))
         .collect();
     painter.add(egui::Shape::line(
-        acceleration_points,
+        throttle_points,
         egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(44, 160, 44)),
+    ));
+    let brake_points = response
+        .brake_inputs
+        .iter()
+        .enumerate()
+        .map(|(step, brake)| egui::pos2(x_at(step), acceleration_y(*brake)))
+        .collect();
+    painter.add(egui::Shape::line(
+        brake_points,
+        egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(255, 127, 14)),
     ));
 
     for (index, (label, color)) in [
         ("목표 속도", egui::Color32::from_rgb(214, 39, 40)),
         ("현재 속도", egui::Color32::from_rgb(31, 119, 180)),
-        ("가속 입력", egui::Color32::from_rgb(44, 160, 44)),
+        ("스로틀", egui::Color32::from_rgb(44, 160, 44)),
+        ("브레이크", egui::Color32::from_rgb(255, 127, 14)),
     ]
     .iter()
     .enumerate()
     {
-        let x = plot.left() + index as f32 * 90.0;
+        let x = plot.left() + index as f32 * 68.0;
         let y = outer.top() + 8.0;
         painter.line_segment(
             [egui::pos2(x, y), egui::pos2(x + 12.0, y)],
@@ -843,9 +884,10 @@ fn draw_inference_chart(
         );
     }
     ui.label(format!(
-        "현재 속도: {:.1} km/h · 가속 입력: {:.1}% · 경과: {:.1}초",
+        "현재 속도: {:.1} km/h · 스로틀: {:.1}% · 브레이크: {:.1}% · 경과: {:.1}초",
         response.current_speed(),
-        response.accelerations.last().copied().unwrap_or(0.0),
+        response.throttle_inputs.last().copied().unwrap_or(0.0),
+        response.brake_inputs.last().copied().unwrap_or(0.0),
         response.steps_elapsed as f32 * LIVE_UPDATE_INTERVAL.as_secs_f32()
     ));
 }
@@ -941,10 +983,15 @@ fn draw_chart(ui: &mut egui::Ui, episode: &Episode) {
         .iter()
         .map(|sample| egui::pos2(x_at(sample.time), speed_y(sample.current_speed)))
         .collect();
-    let acceleration: Vec<_> = episode
+    let throttle: Vec<_> = episode
         .samples
         .iter()
-        .map(|sample| egui::pos2(x_at(sample.time), acceleration_y(sample.acceleration)))
+        .map(|sample| egui::pos2(x_at(sample.time), acceleration_y(sample.throttle)))
+        .collect();
+    let brake: Vec<_> = episode
+        .samples
+        .iter()
+        .map(|sample| egui::pos2(x_at(sample.time), acceleration_y(sample.brake)))
         .collect();
     painter.add(egui::Shape::line(
         target,
@@ -955,20 +1002,25 @@ fn draw_chart(ui: &mut egui::Ui, episode: &Episode) {
         egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(31, 119, 180)),
     ));
     painter.add(egui::Shape::line(
-        acceleration,
+        throttle,
         egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(44, 160, 44)),
+    ));
+    painter.add(egui::Shape::line(
+        brake,
+        egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(255, 127, 14)),
     ));
 
     let legend_y = outer.top() + 4.0;
     for (index, (label, color)) in [
         ("목표 속도", egui::Color32::from_rgb(214, 39, 40)),
         ("현재 속도", egui::Color32::from_rgb(31, 119, 180)),
-        ("가속 입력", egui::Color32::from_rgb(44, 160, 44)),
+        ("스로틀", egui::Color32::from_rgb(44, 160, 44)),
+        ("브레이크", egui::Color32::from_rgb(255, 127, 14)),
     ]
     .iter()
     .enumerate()
     {
-        let x = plot.left() + index as f32 * 112.0;
+        let x = plot.left() + index as f32 * 100.0;
         painter.line_segment(
             [
                 egui::pos2(x, legend_y + 7.0),
@@ -1045,8 +1097,9 @@ mod tests {
 
     #[test]
     fn loads_episode_samples_from_csv() {
-        let path =
-            write_temp_csv("time,target_speed,current_speed,accel\n0,80,0,50.5\n1,80,1,51\n");
+        let path = write_temp_csv(
+            "time,target_speed,current_speed,throttle,brake\n0,80,0,50.5,0\n1,80,1,45,3.5\n",
+        );
         let result = load_episode(&path, "경차", 300, 150.0);
         fs::remove_file(path).unwrap();
 
@@ -1055,12 +1108,13 @@ mod tests {
         assert_eq!(episode.vehicle_name, "경차");
         assert_eq!(episode.samples.len(), 2);
         assert_eq!(episode.samples[1].current_speed, 1.0);
-        assert_eq!(episode.samples[1].acceleration, 51.0);
+        assert_eq!(episode.samples[1].throttle, 45.0);
+        assert_eq!(episode.samples[1].brake, 3.5);
     }
 
     #[test]
     fn rejects_rows_with_missing_columns() {
-        let path = write_temp_csv("time,target_speed,current_speed,accel\n0,80,0\n");
+        let path = write_temp_csv("time,target_speed,current_speed,throttle,brake\n0,80,0\n");
         let result = load_episode(&path, "경차", 300, 150.0);
         fs::remove_file(path).unwrap();
 
@@ -1086,48 +1140,68 @@ mod tests {
             TrainingEvent::Progress(message) if message.contains("All three vehicle models trained")
         )));
         for vehicle in VEHICLES {
+            let csv = fs::read_to_string(output_dir.join(vehicle.result_file)).unwrap();
             assert_eq!(
-                fs::read_to_string(output_dir.join(vehicle.result_file))
-                    .unwrap()
-                    .lines()
-                    .count(),
-                301
+                csv.lines().next(),
+                Some("time,target_speed,current_speed,throttle,brake")
             );
+            assert_eq!(csv.lines().count(), 301);
             for episode in TRAINING_STAGES {
                 assert!(output_dir
-                    .join(format!("model_{}_episode{episode}.pt", vehicle.model_key))
+                    .join(format!(
+                        "model_{}{BRAKE_MODEL_SUFFIX}_episode{episode}.pt",
+                        vehicle.model_key
+                    ))
                     .is_file());
             }
         }
         let model_paths = std::array::from_fn(|index| {
             let vehicle = VEHICLES[index / TRAINING_STAGES.len()];
             let episode = TRAINING_STAGES[index % TRAINING_STAGES.len()];
-            output_dir.join(format!("model_{}_episode{episode}.pt", vehicle.model_key))
+            output_dir.join(format!(
+                "model_{}{BRAKE_MODEL_SUFFIX}_episode{episode}.pt",
+                vehicle.model_key
+            ))
         });
         load_saved_models(&library_path, &model_paths).unwrap();
         let mut current_speeds = [0.0; MODEL_COUNT];
-        for _ in 0..5 {
-            let (next_speeds, accelerations) =
+        for step_index in 0..5 {
+            let (next_speeds, throttles, brakes) =
                 run_saved_models_step_from_speeds(&library_path, 80.0, current_speeds).unwrap();
             assert!(next_speeds.iter().enumerate().all(|(index, speed)| {
                 let vehicle = VEHICLES[index / TRAINING_STAGES.len()];
                 speed.is_finite() && (0.0..=vehicle.max_speed).contains(speed)
             }));
-            assert!(accelerations
+            if step_index == 0 {
+                assert!(
+                    next_speeds.iter().all(|speed| *speed > 0.0),
+                    "every checkpoint should accelerate a stopped vehicle toward an 80 km/h target"
+                );
+            }
+            assert!(throttles
                 .iter()
-                .all(|acceleration| acceleration.is_finite()));
+                .all(|throttle| (0.0..=100.0).contains(throttle)));
+            assert!(brakes.iter().all(|brake| (0.0..=100.0).contains(brake)));
             current_speeds = next_speeds;
         }
-        let (next_speeds, accelerations) =
+        let (next_speeds, throttles, brakes) =
             run_saved_models_step_from_speeds(&library_path, SPEED_AXIS_MAX, current_speeds)
                 .unwrap();
         assert!(next_speeds.iter().enumerate().all(|(index, speed)| {
             let vehicle = VEHICLES[index / TRAINING_STAGES.len()];
             speed.is_finite() && (0.0..=vehicle.max_speed).contains(speed)
         }));
-        assert!(accelerations
+        assert!(throttles
             .iter()
-            .all(|acceleration| acceleration.is_finite()));
+            .all(|throttle| (0.0..=100.0).contains(throttle)));
+        assert!(brakes.iter().all(|brake| (0.0..=100.0).contains(brake)));
+        let braking_speeds = [100.0; MODEL_COUNT];
+        let (_, _, braking_inputs) =
+            run_saved_models_step_from_speeds(&library_path, 40.0, braking_speeds).unwrap();
+        assert!(
+            braking_inputs.iter().any(|brake| *brake > 1.0),
+            "models should learn to apply the brake after a downward target change"
+        );
         fs::remove_dir_all(output_dir).unwrap();
     }
 
@@ -1135,7 +1209,7 @@ mod tests {
     fn keeps_only_the_latest_live_samples() {
         let mut response = ModelResponse::reset();
         for step in 0..=MAX_LIVE_SAMPLES {
-            response.append(step as f32, step as f32);
+            response.append(step as f32, step as f32, 100.0 - step as f32);
         }
 
         assert_eq!(response.steps_elapsed, MAX_LIVE_SAMPLES + 1);
@@ -1156,7 +1230,10 @@ mod tests {
             assert!(has_existing_training_data(&generated_dir));
             for episode in TRAINING_STAGES {
                 fs::write(
-                    generated_dir.join(format!("model_{}_episode{episode}.pt", vehicle.model_key)),
+                    generated_dir.join(format!(
+                        "model_{}{BRAKE_MODEL_SUFFIX}_episode{episode}.pt",
+                        vehicle.model_key
+                    )),
                     "",
                 )
                 .unwrap();
