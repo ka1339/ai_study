@@ -1,0 +1,178 @@
+use crate::config::{BRAKE_MODEL_SUFFIX, MODEL_COUNT, SPEED_AXIS_MAX, TRAINING_STAGES, VEHICLES};
+use crate::data::{has_complete_training_data, has_existing_training_data, load_episode};
+use crate::font::install_korean_font;
+use crate::inference::{ModelResponse, MAX_LIVE_SAMPLES};
+use crate::trainer::{
+    load_saved_models, run_cpp_training, run_saved_models_step_from_speeds, TrainingEvent,
+};
+use eframe::egui;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn write_temp_csv(contents: &str) -> PathBuf {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "training-results-gui-{}-{timestamp}.csv",
+        std::process::id()
+    ));
+    fs::write(&path, contents).unwrap();
+    path
+}
+
+#[test]
+fn loads_episode_samples_from_csv() {
+    let path = write_temp_csv(
+        "time,target_speed,current_speed,throttle,brake\n0,80,0,50.5,0\n1,80,1,45,3.5\n",
+    );
+    let result = load_episode(&path, "경차", 300, 150.0);
+    fs::remove_file(path).unwrap();
+
+    let episode = result.unwrap();
+    assert_eq!(episode.number, 300);
+    assert_eq!(episode.vehicle_name, "경차");
+    assert_eq!(episode.samples.len(), 2);
+    assert_eq!(episode.samples[1].current_speed, 1.0);
+    assert_eq!(episode.samples[1].throttle, 45.0);
+    assert_eq!(episode.samples[1].brake, 3.5);
+}
+
+#[test]
+fn rejects_rows_with_missing_columns() {
+    let path = write_temp_csv("time,target_speed,current_speed,throttle,brake\n0,80,0\n");
+    let result = load_episode(&path, "경차", 300, 150.0);
+    fs::remove_file(path).unwrap();
+
+    assert!(matches!(result, Err(error) if error.contains("열 개수")));
+}
+
+#[test]
+fn invokes_cpp_training_through_ffi() {
+    let output_dir =
+        std::env::temp_dir().join(format!("training-results-ffi-{}", std::process::id()));
+    let library_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("build")
+        .join("Release")
+        .join(format!("speed_trainer.{}", std::env::consts::DLL_EXTENSION));
+    let (sender, receiver) = mpsc::channel();
+
+    let result = run_cpp_training(&library_path, &output_dir, &sender);
+    assert!(result.is_ok(), "{result:?}");
+    assert!(receiver.try_iter().any(|event| matches!(
+        event,
+        TrainingEvent::Progress(message) if message.contains("All three vehicle models trained")
+    )));
+    for vehicle in VEHICLES {
+        let csv = fs::read_to_string(output_dir.join(vehicle.result_file)).unwrap();
+        assert_eq!(
+            csv.lines().next(),
+            Some("time,target_speed,current_speed,throttle,brake")
+        );
+        assert_eq!(csv.lines().count(), 301);
+        for episode in TRAINING_STAGES {
+            assert!(output_dir
+                .join(format!(
+                    "model_{}{BRAKE_MODEL_SUFFIX}_episode{episode}.pt",
+                    vehicle.model_key
+                ))
+                .is_file());
+        }
+    }
+    let model_paths = std::array::from_fn(|index| {
+        let vehicle = VEHICLES[index / TRAINING_STAGES.len()];
+        let episode = TRAINING_STAGES[index % TRAINING_STAGES.len()];
+        output_dir.join(format!(
+            "model_{}{BRAKE_MODEL_SUFFIX}_episode{episode}.pt",
+            vehicle.model_key
+        ))
+    });
+    load_saved_models(&library_path, &model_paths).unwrap();
+    let mut current_speeds = [0.0; MODEL_COUNT];
+    for step_index in 0..5 {
+        let (next_speeds, throttles, brakes) =
+            run_saved_models_step_from_speeds(&library_path, 80.0, current_speeds).unwrap();
+        assert!(next_speeds.iter().enumerate().all(|(index, speed)| {
+            let vehicle = VEHICLES[index / TRAINING_STAGES.len()];
+            speed.is_finite() && (0.0..=vehicle.max_speed).contains(speed)
+        }));
+        if step_index == 0 {
+            assert!(
+                next_speeds.iter().all(|speed| *speed > 0.0),
+                "every checkpoint should accelerate a stopped vehicle toward an 80 km/h target"
+            );
+        }
+        assert!(throttles
+            .iter()
+            .all(|throttle| (0.0..=100.0).contains(throttle)));
+        assert!(brakes.iter().all(|brake| (0.0..=100.0).contains(brake)));
+        current_speeds = next_speeds;
+    }
+    let (next_speeds, throttles, brakes) =
+        run_saved_models_step_from_speeds(&library_path, SPEED_AXIS_MAX, current_speeds).unwrap();
+    assert!(next_speeds.iter().enumerate().all(|(index, speed)| {
+        let vehicle = VEHICLES[index / TRAINING_STAGES.len()];
+        speed.is_finite() && (0.0..=vehicle.max_speed).contains(speed)
+    }));
+    assert!(throttles
+        .iter()
+        .all(|throttle| (0.0..=100.0).contains(throttle)));
+    assert!(brakes.iter().all(|brake| (0.0..=100.0).contains(brake)));
+    let braking_speeds = [100.0; MODEL_COUNT];
+    let (_, _, braking_inputs) =
+        run_saved_models_step_from_speeds(&library_path, 40.0, braking_speeds).unwrap();
+    assert!(
+        braking_inputs.iter().any(|brake| *brake > 1.0),
+        "models should learn to apply the brake after a downward target change"
+    );
+    fs::remove_dir_all(output_dir).unwrap();
+}
+
+#[test]
+fn keeps_only_the_latest_live_samples() {
+    let mut response = ModelResponse::reset();
+    for step in 0..=MAX_LIVE_SAMPLES {
+        response.append(step as f32, step as f32, 100.0 - step as f32);
+    }
+
+    assert_eq!(response.steps_elapsed, MAX_LIVE_SAMPLES + 1);
+    assert_eq!(response.current_speeds.len(), MAX_LIVE_SAMPLES);
+    assert_eq!(response.current_speed(), MAX_LIVE_SAMPLES as f32);
+}
+
+#[test]
+fn recognizes_complete_vehicle_stage_training_data() {
+    let generated_dir =
+        std::env::temp_dir().join(format!("training-results-data-{}", std::process::id()));
+    fs::create_dir_all(&generated_dir).unwrap();
+    assert!(!has_complete_training_data(&generated_dir));
+    assert!(!has_existing_training_data(&generated_dir));
+
+    for vehicle in VEHICLES {
+        fs::write(generated_dir.join(vehicle.result_file), "").unwrap();
+        assert!(has_existing_training_data(&generated_dir));
+        for episode in TRAINING_STAGES {
+            fs::write(
+                generated_dir.join(format!(
+                    "model_{}{BRAKE_MODEL_SUFFIX}_episode{episode}.pt",
+                    vehicle.model_key
+                )),
+                "",
+            )
+            .unwrap();
+        }
+    }
+    assert!(has_complete_training_data(&generated_dir));
+    fs::remove_dir_all(generated_dir).unwrap();
+}
+
+#[test]
+#[cfg(windows)]
+fn installs_korean_font() {
+    install_korean_font(&egui::Context::default()).unwrap();
+}

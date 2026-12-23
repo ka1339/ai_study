@@ -7,6 +7,11 @@ library through its C ABI, and the desktop GUI compares four training
 checkpoints for each vehicle in live charts and displays the final training
 episode.
 
+The Rust GUI is split by responsibility under `gui/src`: `app.rs` owns the
+application state and UI, `trainer.rs` handles the C ABI, `data.rs` loads
+training results, `charts.rs` renders graphs, and `config.rs`, `inference.rs`,
+and `font.rs` hold shared configuration, live inference state, and font setup.
+
 ## Run
 
 ```powershell
