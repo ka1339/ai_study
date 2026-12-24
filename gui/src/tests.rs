@@ -3,7 +3,9 @@ use crate::data::{has_complete_training_data, has_existing_training_data, load_e
 use crate::font::install_korean_font;
 use crate::inference::{ModelResponse, MAX_LIVE_SAMPLES};
 use crate::trainer::{
-    load_saved_models, run_cpp_training, run_saved_models_step_from_speeds, TrainingEvent,
+    load_driving_policy, load_saved_models, run_cpp_training, run_driving_training,
+    run_saved_models_step_from_speeds, start_driving_simulation, step_driving_simulation,
+    TrainingEvent,
 };
 use eframe::egui;
 use std::fs;
@@ -169,6 +171,97 @@ fn recognizes_complete_vehicle_stage_training_data() {
     }
     assert!(has_complete_training_data(&generated_dir));
     fs::remove_dir_all(generated_dir).unwrap();
+}
+
+#[test]
+fn trains_and_runs_seeded_driving_simulation() {
+    let output_dir = std::env::temp_dir().join(format!(
+        "training-results-driving-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let library_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("build")
+        .join("Release")
+        .join(format!("speed_trainer.{}", std::env::consts::DLL_EXTENSION));
+    let (sender, receiver) = mpsc::channel();
+
+    run_driving_training(
+        &library_path,
+        &output_dir,
+        2,
+        4,
+        1234,
+        30.0,
+        30.0,
+        1500.0,
+        35.0,
+        false,
+        &sender,
+    )
+    .unwrap();
+    assert!(output_dir.join("driving_policy.pt").is_file());
+    assert!(output_dir.join("driving_optimizer.pt").is_file());
+    let metrics = fs::read_to_string(output_dir.join("driving_metrics.csv")).unwrap();
+    assert_eq!(
+        metrics.lines().next(),
+        Some("episode,seed,obstacle_count,goal_x_m,goal_y_m,mass_kg,steering_degrees,success,steps,collisions,cumulative_force_n,cumulative_impulse_ns")
+    );
+    assert_eq!(metrics.lines().count(), 3);
+
+    run_driving_training(
+        &library_path,
+        &output_dir,
+        2,
+        4,
+        1234,
+        30.0,
+        30.0,
+        1500.0,
+        35.0,
+        true,
+        &sender,
+    )
+    .unwrap();
+    let accumulated_metrics = fs::read_to_string(output_dir.join("driving_metrics.csv")).unwrap();
+    assert_eq!(accumulated_metrics.lines().count(), 5);
+    for (expected_episode, row) in accumulated_metrics.lines().skip(1).enumerate() {
+        assert_eq!(
+            row.split(',').next().unwrap().parse::<usize>().unwrap(),
+            expected_episode + 1
+        );
+    }
+    assert!(receiver
+        .try_iter()
+        .any(|event| matches!(event, TrainingEvent::Progress(message) if message.contains("저장했습니다"))));
+
+    load_driving_policy(&library_path, &output_dir.join("driving_policy.pt")).unwrap();
+    let first = start_driving_simulation(&library_path, 1234, 4, 30.0, 30.0, 1500.0, 35.0).unwrap();
+    let second =
+        start_driving_simulation(&library_path, 1234, 4, 30.0, 30.0, 1500.0, 35.0).unwrap();
+    assert_eq!(first.obstacle_count, 4);
+    assert_eq!(first.obstacle_x, second.obstacle_x);
+    assert_eq!(first.obstacle_y, second.obstacle_y);
+    assert_eq!(first.x, 8.0);
+    assert_eq!(first.y, 8.0);
+
+    let next = step_driving_simulation(&library_path, second).unwrap();
+    start_driving_simulation(&library_path, 1234, 4, 30.0, 30.0, 1500.0, 35.0).unwrap();
+    let repeated = step_driving_simulation(&library_path, first).unwrap();
+    assert_eq!(next.x, repeated.x);
+    assert_eq!(next.y, repeated.y);
+    assert!(next.x.is_finite() && next.y.is_finite());
+    assert!(next.speed_mps.is_finite() && next.speed_mps >= 0.0);
+    assert!(next.longitudinal_acceleration_mps2.is_finite());
+    assert!(next.yaw_rate_rad_s.is_finite());
+    assert!(next.cumulative_force_n >= 0.0);
+    assert!(next.cumulative_impulse_ns >= 0.0);
+    fs::remove_dir_all(output_dir).unwrap();
 }
 
 #[test]

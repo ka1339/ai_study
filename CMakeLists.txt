@@ -13,7 +13,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 # 4. C ABI 공유 라이브러리
-add_library(speed_trainer SHARED trainer.cpp)
+add_library(speed_trainer SHARED trainer.cpp driving.cpp)
 set_target_properties(speed_trainer PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/$<CONFIG>"
   LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/$<CONFIG>"
@@ -25,6 +25,7 @@ target_link_libraries(speed_trainer PRIVATE "${TORCH_LIBRARIES}")
 
 # 6. [중요] MSVC 전용: 빌드 후 LibTorch DLL을 공유 라이브러리 폴더로 복사
 if (MSVC)
+  target_compile_options(speed_trainer PRIVATE /utf-8)
   # LibTorch의 lib 폴더 내의 모든 .dll 파일을 찾아서 복사합니다.
   file(GLOB TORCH_DLLS "${TORCH_INSTALL_PREFIX}/lib/*.dll")
   add_custom_command(TARGET speed_trainer POST_BUILD

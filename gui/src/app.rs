@@ -4,6 +4,7 @@ use crate::config::{
     TRAINING_STAGES, VEHICLES,
 };
 use crate::data::{has_complete_training_data, has_existing_training_data, load_episode, Episode};
+use crate::driving_ui::DrivingLearning;
 use crate::inference::INFERENCE_CHART_SIZE;
 use crate::inference::{ModelResponse, LIVE_UPDATE_INTERVAL};
 use crate::trainer::{
@@ -17,6 +18,8 @@ use std::time::{Duration, Instant};
 
 pub(super) struct TrainingApp {
     project_dir: PathBuf,
+    active_tab: AppTab,
+    driving: DrivingLearning,
     episodes: Vec<Episode>,
     selected_episode: usize,
     status: String,
@@ -28,6 +31,12 @@ pub(super) struct TrainingApp {
     models_loaded: bool,
     model_responses: Vec<Vec<ModelResponse>>,
     last_live_update: Instant,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AppTab {
+    Speed,
+    Driving,
 }
 
 impl TrainingApp {
@@ -42,7 +51,9 @@ impl TrainingApp {
             .to_path_buf();
 
         let mut app = Self {
-            project_dir,
+            project_dir: project_dir.clone(),
+            active_tab: AppTab::Speed,
+            driving: DrivingLearning::new(project_dir),
             episodes: Vec::new(),
             selected_episode: 0,
             status: String::new(),
@@ -252,6 +263,18 @@ impl eframe::App for TrainingApp {
         }
         if self.training || self.models_loaded {
             context.request_repaint_after(Duration::from_millis(16));
+        }
+
+        egui::TopBottomPanel::top("main_tabs").show(context, |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.active_tab, AppTab::Speed, "속도 학습");
+                ui.selectable_value(&mut self.active_tab, AppTab::Driving, "차량 주행 학습");
+            });
+        });
+
+        if self.active_tab == AppTab::Driving {
+            self.driving.update(context);
+            return;
         }
 
         egui::SidePanel::left("training_controls")

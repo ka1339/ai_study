@@ -41,4 +41,8 @@ fn main() {
         "cargo:rerun-if-changed={}",
         project_dir.join("trainer.cpp").display()
     );
+    println!(
+        "cargo:rerun-if-changed={}",
+        project_dir.join("driving.cpp").display()
+    );
 }

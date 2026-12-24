@@ -22,6 +22,92 @@ type RunTraining = unsafe extern "C" fn(
 type LoadSavedModels = unsafe extern "C" fn(*const *const c_char, usize, *mut c_char, usize) -> i32;
 type RunSavedModelsStep =
     unsafe extern "C" fn(f32, *mut f32, *mut f32, *mut f32, usize, *mut c_char, usize) -> i32;
+type RunDrivingTraining = unsafe extern "C" fn(
+    *const c_char,
+    i32,
+    i32,
+    u32,
+    f32,
+    f32,
+    f32,
+    f32,
+    i32,
+    TrainingLogCallback,
+    *mut c_void,
+    *mut c_char,
+    usize,
+) -> i32;
+type LoadDrivingPolicy = unsafe extern "C" fn(*const c_char, *mut c_char, usize) -> i32;
+type StartDrivingSimulation = unsafe extern "C" fn(
+    u32,
+    i32,
+    f32,
+    f32,
+    f32,
+    f32,
+    *mut DrivingSnapshot,
+    *mut c_char,
+    usize,
+) -> i32;
+type StepDrivingSimulation = unsafe extern "C" fn(*mut DrivingSnapshot, *mut c_char, usize) -> i32;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct DrivingSnapshot {
+    pub(super) x: f32,
+    pub(super) y: f32,
+    pub(super) heading_rad: f32,
+    pub(super) speed_mps: f32,
+    pub(super) longitudinal_acceleration_mps2: f32,
+    pub(super) lateral_acceleration_mps2: f32,
+    pub(super) yaw_rate_rad_s: f32,
+    pub(super) goal_x: f32,
+    pub(super) goal_y: f32,
+    pub(super) throttle: f32,
+    pub(super) brake: f32,
+    pub(super) steering: f32,
+    pub(super) collision_force_n: f32,
+    pub(super) cumulative_force_n: f32,
+    pub(super) cumulative_impulse_ns: f32,
+    pub(super) obstacle_count: u32,
+    pub(super) steps: u32,
+    pub(super) collisions: u32,
+    pub(super) done: u32,
+    pub(super) success: u32,
+    pub(super) obstacle_x: [f32; 64],
+    pub(super) obstacle_y: [f32; 64],
+    pub(super) obstacle_radius: [f32; 64],
+}
+
+impl Default for DrivingSnapshot {
+    fn default() -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            heading_rad: 0.0,
+            speed_mps: 0.0,
+            longitudinal_acceleration_mps2: 0.0,
+            lateral_acceleration_mps2: 0.0,
+            yaw_rate_rad_s: 0.0,
+            goal_x: 0.0,
+            goal_y: 0.0,
+            throttle: 0.0,
+            brake: 0.0,
+            steering: 0.0,
+            collision_force_n: 0.0,
+            cumulative_force_n: 0.0,
+            cumulative_impulse_ns: 0.0,
+            obstacle_count: 0,
+            steps: 0,
+            collisions: 0,
+            done: 0,
+            success: 0,
+            obstacle_x: [0.0; 64],
+            obstacle_y: [0.0; 64],
+            obstacle_radius: [0.0; 64],
+        }
+    }
+}
 
 #[cfg(windows)]
 type TrainerLibrary = libloading::os::windows::Library;
@@ -100,6 +186,159 @@ pub(super) fn run_cpp_training(
         } else {
             Err(error.into_owned())
         }
+    }
+}
+
+pub(super) fn run_driving_training(
+    library_path: &Path,
+    output_dir: &Path,
+    episodes: i32,
+    obstacle_count: i32,
+    seed: u32,
+    goal_x: f32,
+    goal_y: f32,
+    mass_kg: f32,
+    steering_degrees: f32,
+    resume: bool,
+    sender: &Sender<TrainingEvent>,
+) -> Result<(), String> {
+    let run_training = {
+        let library = load_trainer_library(library_path)?;
+        unsafe {
+            library
+                .as_ref()
+                .expect("trainer library initialized")
+                .get::<RunDrivingTraining>(b"run_driving_training\0")
+                .map(|symbol| *symbol)
+        }
+        .map_err(|error| format!("주행 학습 함수 연결 실패: {error}"))?
+    };
+
+    let output_path = path_to_c_string(output_dir)?;
+    let mut error_buffer = vec![0_i8; 2048];
+    let sender_ptr = sender as *const Sender<TrainingEvent> as *mut c_void;
+    let result = unsafe {
+        run_training(
+            output_path.as_ptr(),
+            episodes,
+            obstacle_count,
+            seed,
+            goal_x,
+            goal_y,
+            mass_kg,
+            steering_degrees,
+            i32::from(resume),
+            on_training_log,
+            sender_ptr,
+            error_buffer.as_mut_ptr(),
+            error_buffer.len(),
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(read_ffi_error(&error_buffer, result))
+    }
+}
+
+pub(super) fn load_driving_policy(library_path: &Path, model_path: &Path) -> Result<(), String> {
+    if !model_path.is_file() {
+        return Err(format!(
+            "주행 모델 파일을 찾을 수 없습니다: {}",
+            model_path.display()
+        ));
+    }
+    let load_policy = {
+        let library = load_trainer_library(library_path)?;
+        unsafe {
+            library
+                .as_ref()
+                .expect("trainer library initialized")
+                .get::<LoadDrivingPolicy>(b"load_driving_policy\0")
+                .map(|symbol| *symbol)
+        }
+        .map_err(|error| format!("주행 모델 로드 함수 연결 실패: {error}"))?
+    };
+    let model_path = path_to_c_string(model_path)?;
+    let mut error_buffer = vec![0_i8; 2048];
+    let result = unsafe {
+        load_policy(
+            model_path.as_ptr(),
+            error_buffer.as_mut_ptr(),
+            error_buffer.len(),
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(read_ffi_error(&error_buffer, result))
+    }
+}
+
+pub(super) fn start_driving_simulation(
+    library_path: &Path,
+    seed: u32,
+    obstacle_count: i32,
+    goal_x: f32,
+    goal_y: f32,
+    mass_kg: f32,
+    steering_degrees: f32,
+) -> Result<DrivingSnapshot, String> {
+    let start_simulation = {
+        let library = load_trainer_library(library_path)?;
+        unsafe {
+            library
+                .as_ref()
+                .expect("trainer library initialized")
+                .get::<StartDrivingSimulation>(b"start_driving_simulation\0")
+                .map(|symbol| *symbol)
+        }
+        .map_err(|error| format!("주행 시뮬레이션 초기화 함수 연결 실패: {error}"))?
+    };
+    let mut snapshot = DrivingSnapshot::default();
+    let mut error_buffer = vec![0_i8; 2048];
+    let result = unsafe {
+        start_simulation(
+            seed,
+            obstacle_count,
+            goal_x,
+            goal_y,
+            mass_kg,
+            steering_degrees,
+            &mut snapshot,
+            error_buffer.as_mut_ptr(),
+            error_buffer.len(),
+        )
+    };
+    if result == 0 {
+        Ok(snapshot)
+    } else {
+        Err(read_ffi_error(&error_buffer, result))
+    }
+}
+
+pub(super) fn step_driving_simulation(
+    library_path: &Path,
+    mut snapshot: DrivingSnapshot,
+) -> Result<DrivingSnapshot, String> {
+    let step_simulation = {
+        let library = load_trainer_library(library_path)?;
+        unsafe {
+            library
+                .as_ref()
+                .expect("trainer library initialized")
+                .get::<StepDrivingSimulation>(b"step_driving_simulation\0")
+                .map(|symbol| *symbol)
+        }
+        .map_err(|error| format!("주행 시뮬레이션 단계 함수 연결 실패: {error}"))?
+    };
+    let mut error_buffer = vec![0_i8; 2048];
+    let result =
+        unsafe { step_simulation(&mut snapshot, error_buffer.as_mut_ptr(), error_buffer.len()) };
+    if result == 0 {
+        Ok(snapshot)
+    } else {
+        Err(read_ffi_error(&error_buffer, result))
     }
 }
 
