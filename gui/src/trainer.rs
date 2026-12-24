@@ -40,7 +40,6 @@ type RunDrivingTraining = unsafe extern "C" fn(
     f32,
     f32,
     i32,
-    i32,
     TrainingLogCallback,
     *mut c_void,
     *mut c_char,
@@ -239,7 +238,6 @@ pub(super) fn run_driving_training(
     mass_kg: f32,
     steering_degrees: f32,
     resume: bool,
-    robust_scenarios: bool,
     sender: &Sender<TrainingEvent>,
 ) -> Result<TrainingOutcome, String> {
     let run_training = {
@@ -268,7 +266,6 @@ pub(super) fn run_driving_training(
             mass_kg,
             steering_degrees,
             i32::from(resume),
-            i32::from(robust_scenarios),
             on_training_log,
             sender_ptr,
             error_buffer.as_mut_ptr(),

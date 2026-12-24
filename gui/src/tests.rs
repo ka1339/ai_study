@@ -30,6 +30,19 @@ fn write_temp_csv(contents: &str) -> PathBuf {
     path
 }
 
+fn trainer_library_path() -> PathBuf {
+    std::env::var_os("SPEED_TRAINER_DLL")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .unwrap()
+                .join("build")
+                .join("Release")
+                .join(format!("speed_trainer.{}", std::env::consts::DLL_EXTENSION))
+        })
+}
+
 #[test]
 fn loads_episode_samples_from_csv() {
     let path = write_temp_csv(
@@ -61,12 +74,7 @@ fn invokes_cpp_training_through_ffi() {
     let _training_guard = SPEED_TRAINING_TEST_LOCK.lock().unwrap();
     let output_dir =
         std::env::temp_dir().join(format!("training-results-ffi-{}", std::process::id()));
-    let library_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join("build")
-        .join("Release")
-        .join(format!("speed_trainer.{}", std::env::consts::DLL_EXTENSION));
+    let library_path = trainer_library_path();
     let (sender, receiver) = mpsc::channel();
 
     let result = run_cpp_training(&library_path, &output_dir, &sender);
@@ -185,12 +193,7 @@ fn stops_speed_training_when_requested() {
         "training-results-stop-speed-{}",
         std::process::id()
     ));
-    let library_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join("build")
-        .join("Release")
-        .join(format!("speed_trainer.{}", std::env::consts::DLL_EXTENSION));
+    let library_path = trainer_library_path();
     set_training_cancel(&library_path, SPEED_TRAINING_KIND, false).unwrap();
     set_training_cancel(&library_path, SPEED_TRAINING_KIND, true).unwrap();
     let (sender, _receiver) = mpsc::channel();
@@ -203,6 +206,7 @@ fn stops_speed_training_when_requested() {
 
 #[test]
 fn trains_and_runs_seeded_driving_simulation() {
+    let _training_guard = SPEED_TRAINING_TEST_LOCK.lock().unwrap();
     let output_dir = std::env::temp_dir().join(format!(
         "training-results-driving-{}-{}",
         std::process::id(),
@@ -211,18 +215,13 @@ fn trains_and_runs_seeded_driving_simulation() {
             .unwrap()
             .as_nanos()
     ));
-    let library_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join("build")
-        .join("Release")
-        .join(format!("speed_trainer.{}", std::env::consts::DLL_EXTENSION));
+    let library_path = trainer_library_path();
     let (sender, receiver) = mpsc::channel();
 
     run_driving_training(
         &library_path,
         &output_dir,
-        2,
+        4,
         4,
         1234,
         30.0,
@@ -230,18 +229,43 @@ fn trains_and_runs_seeded_driving_simulation() {
         1500.0,
         35.0,
         false,
-        false,
         &sender,
     )
     .unwrap();
-    assert!(output_dir.join("driving_policy_v2.pt").is_file());
-    assert!(output_dir.join("driving_optimizer_v2.pt").is_file());
-    let metrics = fs::read_to_string(output_dir.join("driving_metrics.csv")).unwrap();
+    assert!(output_dir.join("driving_policy_stage_v2.pt").is_file());
+    assert!(output_dir.join("driving_best_policy_stage_v2.pt").is_file());
+    assert!(output_dir.join("driving_optimizer_stage_v2.pt").is_file());
+    assert!(output_dir.join("driving_curriculum_state_v2.csv").is_file());
+    let metrics = fs::read_to_string(output_dir.join("driving_curriculum_metrics_v2.csv")).unwrap();
     assert_eq!(
         metrics.lines().next(),
-        Some("episode,seed,obstacle_count,goal_x_m,goal_y_m,mass_kg,steering_degrees,success,steps,collisions,cumulative_force_n,cumulative_impulse_ns")
+        Some("episode,seed,obstacle_count,goal_x_m,goal_y_m,mass_kg,steering_degrees,success,steps,collisions,cumulative_force_n,cumulative_impulse_ns,stage,expert_success")
     );
-    assert_eq!(metrics.lines().count(), 3);
+    assert_eq!(metrics.lines().count(), 5);
+    let first_episode_obstacles = metrics
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split(',')
+        .nth(2)
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    let second_episode_obstacles = metrics
+        .lines()
+        .nth(2)
+        .unwrap()
+        .split(',')
+        .nth(2)
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    assert!(first_episode_obstacles < 4);
+    assert!(second_episode_obstacles <= 4);
+    let first_episode_fields: Vec<_> = metrics.lines().nth(1).unwrap().split(',').collect();
+    let first_goal_x = first_episode_fields[3].parse::<f32>().unwrap();
+    let first_goal_y = first_episode_fields[4].parse::<f32>().unwrap();
+    assert!(f32::hypot(first_goal_x - 8.0, first_goal_y - 8.0) < f32::hypot(22.0, 22.0));
     for row in metrics.lines().skip(1) {
         let fields: Vec<_> = row.split(',').collect();
         assert_eq!(fields[5].parse::<f32>().unwrap(), 1500.0);
@@ -259,23 +283,57 @@ fn trains_and_runs_seeded_driving_simulation() {
         1500.0,
         35.0,
         true,
-        false,
         &sender,
     )
     .unwrap();
-    let accumulated_metrics = fs::read_to_string(output_dir.join("driving_metrics.csv")).unwrap();
-    assert_eq!(accumulated_metrics.lines().count(), 5);
+    let mismatched_resume = run_driving_training(
+        &library_path,
+        &output_dir,
+        1,
+        4,
+        1234,
+        31.0,
+        30.0,
+        1500.0,
+        35.0,
+        true,
+        &sender,
+    );
+    assert!(matches!(
+        mismatched_resume,
+        Err(error) if error.contains("같은 목적지")
+    ));
+    let accumulated_metrics =
+        fs::read_to_string(output_dir.join("driving_curriculum_metrics_v2.csv")).unwrap();
+    assert_eq!(accumulated_metrics.lines().count(), 7);
     for (expected_episode, row) in accumulated_metrics.lines().skip(1).enumerate() {
         assert_eq!(
             row.split(',').next().unwrap().parse::<usize>().unwrap(),
             expected_episode + 1
         );
     }
-    assert!(receiver
+    let progress_messages: Vec<_> = receiver
         .try_iter()
-        .any(|event| matches!(event, TrainingEvent::Progress(message) if message.contains("저장했습니다"))));
+        .filter_map(|event| match event {
+            TrainingEvent::Progress(message) => Some(message),
+            TrainingEvent::Finished(_) => None,
+        })
+        .collect();
+    assert!(progress_messages
+        .iter()
+        .any(|message| message.contains("저장했습니다")));
+    assert!(progress_messages
+        .iter()
+        .any(|message| message.contains("최근") && !message.contains("NaN")));
+    assert!(progress_messages
+        .iter()
+        .any(|message| message.contains("고정 평가")));
 
-    load_driving_policy(&library_path, &output_dir.join("driving_policy_v2.pt")).unwrap();
+    load_driving_policy(
+        &library_path,
+        &output_dir.join("driving_best_policy_stage_v2.pt"),
+    )
+    .unwrap();
     let first = start_driving_simulation(&library_path, 1234, 4, 30.0, 30.0, 1500.0, 35.0).unwrap();
     let second =
         start_driving_simulation(&library_path, 1234, 4, 30.0, 30.0, 1500.0, 35.0).unwrap();
@@ -291,7 +349,7 @@ fn trains_and_runs_seeded_driving_simulation() {
     assert_eq!(next.x, repeated.x);
     assert_eq!(next.y, repeated.y);
     assert!(next.x.is_finite() && next.y.is_finite());
-    assert!(next.speed_mps.is_finite() && next.speed_mps >= 0.0);
+    assert!(next.speed_mps.is_finite() && next.speed_mps > 0.0);
     assert!(next.longitudinal_acceleration_mps2.is_finite());
     assert!(next.yaw_rate_rad_s.is_finite());
     assert!(next.cumulative_force_n >= 0.0);
@@ -331,30 +389,59 @@ fn trains_and_runs_seeded_driving_simulation() {
         1500.0,
         35.0,
         true,
-        true,
         &sender,
     )
     .unwrap();
-    let varied_metrics = fs::read_to_string(output_dir.join("driving_metrics.csv")).unwrap();
-    let varied_rows: Vec<_> = varied_metrics.lines().skip(5).collect();
-    assert_eq!(varied_rows.len(), 8);
-    assert!(varied_rows.iter().all(|row| {
+    let curriculum_metrics =
+        fs::read_to_string(output_dir.join("driving_curriculum_metrics_v2.csv")).unwrap();
+    let stage_rows: Vec<_> = curriculum_metrics.lines().skip(7).collect();
+    assert_eq!(stage_rows.len(), 8);
+    assert!(stage_rows.iter().all(|row| {
         let fields: Vec<_> = row.split(',').collect();
         let obstacles = fields[2].parse::<usize>().unwrap();
-        let goal_x = fields[3].parse::<f32>().unwrap();
-        let goal_y = fields[4].parse::<f32>().unwrap();
-        obstacles <= 4 && (10.0..=95.0).contains(&goal_x) && (10.0..=95.0).contains(&goal_y)
+        let stage = fields[12].parse::<usize>().unwrap();
+        obstacles <= 4 && stage <= 2
     }));
-    assert!(varied_rows.iter().all(|row| {
+    assert!(stage_rows.iter().all(|row| {
         let fields: Vec<_> = row.split(',').collect();
         fields[5].parse::<f32>().unwrap() == 1500.0 && fields[6].parse::<f32>().unwrap() == 35.0
     }));
-    assert!(varied_rows
-        .iter()
-        .any(|row| row.split(',').nth(2).unwrap() != "4"));
-    assert!(varied_rows
-        .iter()
-        .any(|row| row.split(',').nth(3).unwrap() != "30"));
+    let curriculum_state =
+        fs::read_to_string(output_dir.join("driving_curriculum_state_v2.csv")).unwrap();
+    let state_fields: Vec<_> = curriculum_state.trim().split(',').collect();
+    assert_eq!(state_fields[0], "2");
+    let saved_stage = state_fields[1].parse::<usize>().unwrap();
+    assert!(saved_stage <= 3);
+    assert_eq!(state_fields.len(), 12);
+    let difficulty = state_fields[4].parse::<f32>().unwrap();
+    assert!((0.05..=1.0).contains(&difficulty));
+    let curriculum_window_episodes = state_fields[5].parse::<usize>().unwrap();
+    let curriculum_window_successes = state_fields[6].parse::<usize>().unwrap();
+    assert!(curriculum_window_episodes < 50);
+    assert!(curriculum_window_successes <= curriculum_window_episodes);
+    let last_metrics_stage = curriculum_metrics
+        .lines()
+        .last()
+        .unwrap()
+        .split(',')
+        .nth(12)
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    assert!(saved_stage == last_metrics_stage || saved_stage == last_metrics_stage + 1);
+    if saved_stage == last_metrics_stage {
+        let stage_episode_count = curriculum_metrics
+            .lines()
+            .skip(1)
+            .filter(|row| row.split(',').nth(12).unwrap().parse::<usize>().unwrap() == saved_stage)
+            .count();
+        assert_eq!(
+            state_fields[2].parse::<usize>().unwrap(),
+            stage_episode_count
+        );
+    } else {
+        assert_eq!(state_fields[2], "0");
+    }
 
     let cancelled_output = output_dir.join("cancelled");
     set_training_cancel(&library_path, DRIVING_TRAINING_KIND, false).unwrap();
@@ -373,14 +460,107 @@ fn trains_and_runs_seeded_driving_simulation() {
             1500.0,
             35.0,
             false,
-            true,
             &worker_sender,
         )
     });
     set_training_cancel(&library_path, DRIVING_TRAINING_KIND, true).unwrap();
     assert_eq!(worker.join().unwrap().unwrap(), TrainingOutcome::Cancelled);
-    assert!(cancelled_output.join("driving_policy_v2.pt").is_file());
-    assert!(cancelled_output.join("driving_optimizer_v2.pt").is_file());
+    assert!(cancelled_output
+        .join("driving_policy_stage_v2.pt")
+        .is_file());
+    assert!(cancelled_output
+        .join("driving_best_policy_stage_v2.pt")
+        .is_file());
+    assert!(cancelled_output
+        .join("driving_optimizer_stage_v2.pt")
+        .is_file());
+    assert!(cancelled_output
+        .join("driving_curriculum_state_v2.csv")
+        .is_file());
+    fs::remove_dir_all(output_dir).unwrap();
+}
+
+#[test]
+fn adapts_fixed_task_difficulty_after_a_success_window() {
+    let _training_guard = SPEED_TRAINING_TEST_LOCK.lock().unwrap();
+    let output_dir = std::env::temp_dir().join(format!(
+        "training-results-adaptive-driving-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let library_path = trainer_library_path();
+    let (sender, receiver) = mpsc::channel();
+    run_driving_training(
+        &library_path,
+        &output_dir,
+        55,
+        16,
+        2468,
+        90.0,
+        90.0,
+        1500.0,
+        35.0,
+        false,
+        &sender,
+    )
+    .unwrap();
+
+    let metrics = fs::read_to_string(output_dir.join("driving_curriculum_metrics_v2.csv")).unwrap();
+    let rows: Vec<_> = metrics.lines().skip(1).collect();
+    assert_eq!(rows.len(), 55);
+    let easy_successes = rows
+        .iter()
+        .filter(|row| {
+            row.split(',').next().unwrap().parse::<usize>().unwrap() % 10 != 0
+                && row.split(',').nth(7) == Some("1")
+        })
+        .count();
+    assert!(easy_successes >= 45);
+    let expert_successes = rows
+        .iter()
+        .filter(|row| row.split(',').nth(13) == Some("1"))
+        .count();
+    assert!(expert_successes >= 50);
+    let first: Vec<_> = rows[0].split(',').collect();
+    assert_eq!(first[2], "0");
+    assert!(
+        f32::hypot(
+            first[3].parse::<f32>().unwrap() - 8.0,
+            first[4].parse::<f32>().unwrap() - 8.0
+        ) < 20.0
+    );
+    for row in rows
+        .iter()
+        .filter(|row| row.split(',').next().unwrap().parse::<usize>().unwrap() % 10 == 0)
+    {
+        let fields: Vec<_> = row.split(',').collect();
+        assert_eq!(fields[2], "16");
+        assert_eq!(fields[3].parse::<f32>().unwrap(), 90.0);
+        assert_eq!(fields[4].parse::<f32>().unwrap(), 90.0);
+    }
+
+    let state = fs::read_to_string(output_dir.join("driving_curriculum_state_v2.csv")).unwrap();
+    let state_fields: Vec<_> = state.trim().split(',').collect();
+    assert_eq!(state_fields[0], "2");
+    assert_eq!(state_fields[1], "0");
+    assert_eq!(state_fields[5], "0");
+    assert!((state_fields[4].parse::<f32>().unwrap() - 0.15).abs() < 0.001);
+    let progress_messages: Vec<_> = receiver
+        .try_iter()
+        .filter_map(|event| match event {
+            TrainingEvent::Progress(message) => Some(message),
+            TrainingEvent::Finished(_) => None,
+        })
+        .collect();
+    assert!(progress_messages
+        .iter()
+        .any(|message| message.contains("적응형 난이도")));
+    assert!(progress_messages
+        .iter()
+        .any(|message| message.contains("기본 목적지 숙달 평가: 200/200")));
     fs::remove_dir_all(output_dir).unwrap();
 }
 

@@ -27,7 +27,7 @@ with the button. The window provides horizontal and vertical scrolling to
 navigate the charts and training history.
 
 The vehicle-driving tab uses a 100m × 100m map, a fixed start at (8m, 8m), and
-user-configurable destination coordinates, obstacle count, episode count,
+user-configurable destination coordinates, maximum obstacle count, episode count,
 vehicle mass, maximum steering angle, and map seed. Obstacles are regenerated
 from a different derived seed in each training episode and kept clear of the
 start and goal. The metrics CSV records each episode's map seed and vehicle
@@ -42,16 +42,44 @@ lag; a dynamic bicycle model accounts for front/rear tire slip, tire grip,
 rolling resistance, and aerodynamic drag. Physics advances in 0.01-second
 substeps to detect collisions more reliably. Policies trained with the older
 vehicle model should be retrained for best results.
-`새 학습 시작` creates a fresh policy. `기존 결과에 추가 학습` loads the
-saved policy and optimizer state when available, appends episode metrics with
-continuous episode numbers, and updates the saved state. Older policies
-without an optimizer checkpoint continue from their weights with a fresh
-optimizer.
-`다양한 맵 도착률 향상 학습` trains on randomly selected destinations and
-obstacle layouts, varying the obstacle count from zero up to the configured
-maximum. Its curriculum increases the allowed obstacle count across each
-training batch; use it to continue a saved policy or start a new one. The CSV
-stores the actual destination and obstacle count used for every episode.
+Use `새 단계별 학습 시작` to create a fresh policy and `단계별 학습 이어가기`
+to resume its saved stage, optimizer, and validation progress. Resuming requires
+the same destination, obstacle maximum, vehicle mass, and steering angle as the
+original run. Episode metrics retain every actual result, including failures.
+The improved v2 curriculum starts a new run; existing v1 policies and metrics
+remain untouched because they were produced by the stagnating training method.
+
+Training progresses automatically through three stages:
+
+1. **Fixed-task mastery:** begin with a short goal and no obstacles, then adapt
+   difficulty after 50 non-challenge episodes: raise it at 50% success and lower
+   it below 35%. One in ten episodes remains a full configured-task challenge.
+   Advance after reaching at least **180/200 (90%)** on fixed-task validation
+   maps in **two consecutive evaluations**.
+2. **Nearby-map generalization:** train on goals around the configured
+   destination and obstacle counts near the configured maximum, while retaining
+   some fixed-task episodes. Advance after reaching at least **170/200 (85%)**
+   on nearby maps and **170/200 (85%)** on fixed-task maps in **two consecutive
+   evaluations**.
+3. **Broad-map generalization:** train on destinations across the map and varied
+   obstacle counts, retaining fixed-task and long-distance, high-obstacle
+   episodes. Complete after reaching at least **180/200 (90%)** on broad maps,
+   **40/50 (80%)** on the hard-map subset, and **170/200 (85%)** on fixed-task
+   maps in **two consecutive evaluations**.
+
+PPO now gathers eight episodes before each policy update and respects episode
+boundaries when calculating advantages. Each rollout also receives A* route
+demonstrations; behavior cloning teaches the policy the route-following
+controller, and deployed actions combine that controller with a 15% learned
+policy residual. Validation therefore measures the actual hybrid driving
+system, not an unsupported neural policy by itself. Stage gates are evaluated
+every 100 stage episodes and at the end of a requested batch; a failed
+evaluation resets the consecutive-pass count. A separate best policy is
+evaluated every 24 episodes on 32 fixed maps and kept for simulation, while the
+latest policy and optimizer continue training even when a checkpoint score
+temporarily drops. This avoids repeatedly undoing learning progress. The
+current stage, adaptive difficulty, and its 50-episode success window persist
+across resume and cancellation.
 The episode request limit is 5,000. Press `학습 중지` to stop either speed or
 driving training; driving training saves the policy and completed episodes,
 while speed training keeps its completed checkpoints.
@@ -59,13 +87,17 @@ while speed training keeps its completed checkpoints.
 The policy can command forward drive or reverse drive, in addition to braking
 and steering. Reverse is selected by a negative drive command; the vehicle
 slows through zero before its signed longitudinal velocity changes direction.
-The updated action semantics are stored in `driving_policy_v2.pt` and
-`driving_optimizer_v2.pt`. Older `driving_policy.pt` files are left untouched
-but are not loaded, because their action meaning does not include reverse.
+The staged curriculum uses separate versioned files; previous policy files are
+left untouched and are not loaded into the improved curriculum.
 
-Driving models and metrics are stored under `generated/driving/` as
-`driving_policy_v2.pt`, `driving_optimizer_v2.pt`, and `driving_metrics.csv`. The
-live map displays the route, obstacles, destination, speed, acceleration,
+Driving state is stored under `generated/driving/` as
+`driving_policy_stage_v2.pt` (latest training policy),
+`driving_best_policy_stage_v2.pt` (policy used for simulation),
+`driving_optimizer_stage_v2.pt`, `driving_curriculum_state_v2.csv`, and
+`driving_curriculum_metrics_v2.csv`. The metrics CSV includes the stage and
+scenario for each episode, plus whether the A* expert completed that map. The
+live map displays the route, obstacles,
+destination, speed, acceleration,
 gyroscope rate, and control outputs. Collision reporting separates the sum of
 per-impact average forces over a physics substep in newtons (N) from
 accumulated impulse in newton-seconds (N·s); impulse is the more physically

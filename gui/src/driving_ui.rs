@@ -66,9 +66,13 @@ impl DrivingLearning {
                     app.status = format!("저장된 주행 정책을 불러오지 못했습니다: {error}");
                 }
             }
-        } else if app.legacy_model_path().is_file() {
+        } else if app.legacy_model_path().is_file()
+            || app.previous_model_path().is_file()
+            || app.previous_stage_model_path().is_file()
+        {
             app.status =
-                "이전 주행 모델은 후진 제어와 새 물리에 맞지 않아 새로 학습해야 합니다.".to_owned();
+                "이전 주행 모델은 개선된 학습 방식과 호환되지 않습니다. 새 단계별 학습을 시작하세요."
+                    .to_owned();
         }
         app
     }
@@ -85,18 +89,34 @@ impl DrivingLearning {
     }
 
     fn model_path(&self) -> PathBuf {
-        self.output_dir().join("driving_policy_v2.pt")
+        self.output_dir().join("driving_best_policy_stage_v2.pt")
+    }
+
+    fn training_model_path(&self) -> PathBuf {
+        self.output_dir().join("driving_policy_stage_v2.pt")
     }
 
     fn legacy_model_path(&self) -> PathBuf {
         self.output_dir().join("driving_policy.pt")
     }
 
-    fn metrics_path(&self) -> PathBuf {
-        self.output_dir().join("driving_metrics.csv")
+    fn previous_model_path(&self) -> PathBuf {
+        self.output_dir().join("driving_policy_v2.pt")
     }
 
-    fn start_training(&mut self, resume: bool, robust_scenarios: bool) {
+    fn previous_stage_model_path(&self) -> PathBuf {
+        self.output_dir().join("driving_policy_stage_v1.pt")
+    }
+
+    fn metrics_path(&self) -> PathBuf {
+        self.output_dir().join("driving_curriculum_metrics_v2.csv")
+    }
+
+    fn curriculum_path(&self) -> PathBuf {
+        self.output_dir().join("driving_curriculum_state_v2.csv")
+    }
+
+    fn start_training(&mut self, resume: bool) {
         let library_path = self.library_path();
         if !library_path.is_file() {
             self.status = format!(
@@ -105,8 +125,13 @@ impl DrivingLearning {
             );
             return;
         }
-        if resume && (!self.model_path().is_file() || !self.metrics_path().is_file()) {
-            self.status = "이어 학습할 모델과 학습 이력이 모두 필요합니다.".to_owned();
+        if resume
+            && (!self.training_model_path().is_file()
+                || !self.metrics_path().is_file()
+                || !self.curriculum_path().is_file())
+        {
+            self.status =
+                "이어 학습할 최신 정책, 학습 이력, 단계 상태 파일이 모두 필요합니다.".to_owned();
             return;
         }
         if let Err(error) = set_training_cancel(&library_path, DRIVING_TRAINING_KIND, false) {
@@ -135,7 +160,6 @@ impl DrivingLearning {
                 mass_kg,
                 steering_degrees,
                 resume,
-                robust_scenarios,
                 &sender,
             );
             let _ = sender.send(TrainingEvent::Finished(result));
@@ -147,12 +171,10 @@ impl DrivingLearning {
         self.simulation_running = false;
         self.snapshot = None;
         self.log.clear();
-        self.status = if robust_scenarios {
-            "다양한 목적지·장애물 맵으로 도착률 향상 학습을 시작했습니다.".to_owned()
-        } else if resume {
-            "저장된 정책을 이어 학습하고 새 에피소드 결과를 추가합니다.".to_owned()
+        self.status = if resume {
+            "저장된 단계별 정책으로 현재 단계를 이어 학습합니다.".to_owned()
         } else {
-            "새 주행 정책 학습을 시작했습니다.".to_owned()
+            "새 단계별 주행 정책 학습을 시작했습니다.".to_owned()
         };
     }
 
@@ -309,7 +331,9 @@ impl DrivingLearning {
                         });
                     } else {
                         ui.heading("차량 주행 학습");
-                        ui.label("100m × 100m 맵에서 장애물을 회피해 지정한 목적지에 도달하도록 PPO로 학습합니다.");
+                        ui.label("A* 경로 전문가 시범과 PPO 학습을 결합하고, 성공률에 따라 난이도를 조절합니다.");
+                        ui.label("기본 목적지 숙달 후 주변 맵, 전체 맵 순서로 진행합니다.");
+                        ui.label("승급 기준: 기본 90%, 주변 맵 85%+기본 85%, 전체 맵 90%+어려운 맵 80%+기본 85%; 각 기준 2회 연속 통과.");
                     }
                     ui.separator();
                     let inputs_enabled = !self.training && !self.simulation_running;
@@ -318,7 +342,7 @@ impl DrivingLearning {
                             ui.add(egui::Slider::new(&mut self.episodes, 1..=5000).text("학습 에피소드"));
                             ui.add(
                                 egui::Slider::new(&mut self.obstacle_count, 0..=64)
-                                    .text("랜덤 장애물 수"),
+                                    .text("최대 랜덤 장애물 수"),
                             );
                             ui.horizontal(|ui| {
                                 ui.label("맵 시드");
@@ -378,33 +402,24 @@ impl DrivingLearning {
                             if ui
                                 .add_enabled(
                                     !self.training && !self.simulation_running,
-                                    egui::Button::new("새 학습 시작"),
+                                    egui::Button::new("새 단계별 학습 시작"),
                                 )
                                 .clicked()
                             {
-                                self.start_training(false, false);
+                                self.start_training(false);
                             }
                             if ui
                                 .add_enabled(
                                     self.model_loaded
                                         && self.metrics_path().is_file()
+                                        && self.curriculum_path().is_file()
                                         && !self.training
                                         && !self.simulation_running,
-                                    egui::Button::new("기존 결과에 추가 학습"),
+                                    egui::Button::new("단계별 학습 이어가기"),
                                 )
                                 .clicked()
                             {
-                                self.start_training(true, false);
-                            }
-                            if ui
-                                .add_enabled(
-                                    !self.training && !self.simulation_running,
-                                    egui::Button::new("다양한 맵 도착률 향상 학습"),
-                                )
-                                .clicked()
-                            {
-                                let resume = self.model_loaded && self.metrics_path().is_file();
-                                self.start_training(resume, true);
+                                self.start_training(true);
                             }
                         }
                         if ui

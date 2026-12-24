@@ -6,11 +6,15 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <iterator>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <queue>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -77,7 +81,17 @@ constexpr size_t max_obstacles = 64;
 constexpr int max_episode_steps = 500;
 constexpr char metrics_header[] =
     "episode,seed,obstacle_count,goal_x_m,goal_y_m,mass_kg,steering_degrees,"
-    "success,steps,collisions,cumulative_force_n,cumulative_impulse_ns";
+    "success,steps,collisions,cumulative_force_n,cumulative_impulse_ns,stage,expert_success";
+constexpr int fixed_task_stage = 0;
+constexpr int nearby_maps_stage = 1;
+constexpr int diverse_maps_stage = 2;
+constexpr int completed_training_stage = 3;
+constexpr uint64_t stage_evaluation_interval = 100;
+constexpr uint64_t checkpoint_evaluation_interval = 24;
+constexpr uint64_t curriculum_window_size = 50;
+constexpr size_t ppo_rollout_episodes = 8;
+constexpr size_t stage_validation_scenarios = 200;
+constexpr size_t checkpoint_validation_scenarios = 32;
 
 struct Obstacle
 {
@@ -119,6 +133,12 @@ struct StepResult
     float collision_force;
 };
 
+struct Waypoint
+{
+    float x;
+    float y;
+};
+
 struct World
 {
     Vehicle vehicle;
@@ -134,6 +154,8 @@ struct World
     float reverse = 0.0f;
     float brake = 0.0f;
     float steering = 0.0f;
+    std::vector<Waypoint> navigation_path;
+    size_t navigation_cursor = 0;
     bool done = false;
     bool success = false;
 
@@ -475,6 +497,235 @@ struct World
     }
 };
 
+std::vector<Waypoint> plan_navigation_path(const World &world)
+{
+    constexpr int grid_size = 100;
+    constexpr int cell_count = grid_size * grid_size;
+    constexpr float obstacle_margin = 2.0f;
+    const auto is_blocked = [&](float x, float y)
+    {
+        if (x < vehicle_radius + 0.2f || y < vehicle_radius + 0.2f ||
+            x > map_size - vehicle_radius - 0.2f ||
+            y > map_size - vehicle_radius - 0.2f)
+            return true;
+        for (const auto &obstacle : world.obstacles)
+        {
+            const float clearance =
+                obstacle.radius + vehicle_radius + obstacle_margin;
+            if (std::hypot(x - obstacle.x, y - obstacle.y) < clearance)
+                return true;
+        }
+        return false;
+    };
+    const auto cell_index = [](int x, int y) { return y * grid_size + x; };
+    const int start_x = std::clamp(static_cast<int>(world.vehicle.x), 0, grid_size - 1);
+    const int start_y = std::clamp(static_cast<int>(world.vehicle.y), 0, grid_size - 1);
+    const int goal_x = std::clamp(static_cast<int>(world.goal_x), 0, grid_size - 1);
+    const int goal_y = std::clamp(static_cast<int>(world.goal_y), 0, grid_size - 1);
+    const int start = cell_index(start_x, start_y);
+    const int goal = cell_index(goal_x, goal_y);
+    std::vector<uint8_t> blocked(cell_count, 0);
+    for (int y = 0; y < grid_size; ++y)
+    {
+        for (int x = 0; x < grid_size; ++x)
+            blocked[cell_index(x, y)] = is_blocked(x + 0.5f, y + 0.5f) ? 1U : 0U;
+    }
+    blocked[start] = 0;
+    blocked[goal] = 0;
+
+    struct QueueEntry
+    {
+        float score;
+        int index;
+        bool operator>(const QueueEntry &other) const { return score > other.score; }
+    };
+    std::priority_queue<QueueEntry, std::vector<QueueEntry>, std::greater<QueueEntry>> frontier;
+    std::vector<float> costs(cell_count, std::numeric_limits<float>::infinity());
+    std::vector<int> parents(cell_count, -1);
+    std::vector<uint8_t> visited(cell_count, 0);
+    constexpr std::array<std::array<int, 2>, 8> directions{{
+        {{-1, -1}}, {{0, -1}}, {{1, -1}}, {{-1, 0}},
+        {{1, 0}}, {{-1, 1}}, {{0, 1}}, {{1, 1}}}};
+    costs[start] = 0.0f;
+    frontier.push({std::hypot(
+                       static_cast<float>(goal_x - start_x),
+                       static_cast<float>(goal_y - start_y)),
+                   start});
+    while (!frontier.empty())
+    {
+        const int current = frontier.top().index;
+        frontier.pop();
+        if (visited[current] != 0)
+            continue;
+        visited[current] = 1;
+        if (current == goal)
+            break;
+        const int x = current % grid_size;
+        const int y = current / grid_size;
+        for (const auto &direction : directions)
+        {
+            const int next_x = x + direction[0];
+            const int next_y = y + direction[1];
+            if (next_x < 0 || next_x >= grid_size ||
+                next_y < 0 || next_y >= grid_size)
+                continue;
+            const int next = cell_index(next_x, next_y);
+            if (blocked[next] != 0 || visited[next] != 0)
+                continue;
+            if (direction[0] != 0 && direction[1] != 0 &&
+                (blocked[cell_index(x + direction[0], y)] != 0 ||
+                 blocked[cell_index(x, y + direction[1])] != 0))
+                continue;
+            const float step_cost =
+                direction[0] != 0 && direction[1] != 0 ? 1.41421356f : 1.0f;
+            const float candidate_cost = costs[current] + step_cost;
+            if (candidate_cost >= costs[next])
+                continue;
+            costs[next] = candidate_cost;
+            parents[next] = current;
+            const float heuristic =
+                std::hypot(static_cast<float>(goal_x - next_x),
+                           static_cast<float>(goal_y - next_y));
+            frontier.push({candidate_cost + heuristic, next});
+        }
+    }
+    if (start != goal && parents[goal] == -1)
+        return {};
+
+    std::vector<Waypoint> raw_path;
+    for (int current = goal; current != -1; current = parents[current])
+    {
+        raw_path.push_back(
+            {static_cast<float>(current % grid_size) + 0.5f,
+             static_cast<float>(current / grid_size) + 0.5f});
+        if (current == start)
+            break;
+    }
+    if (raw_path.empty() || (start != goal && parents[goal] == -1))
+        return {};
+    std::reverse(raw_path.begin(), raw_path.end());
+    raw_path.front() = {world.vehicle.x, world.vehicle.y};
+    raw_path.back() = {world.goal_x, world.goal_y};
+
+    const auto line_is_clear = [&](const Waypoint &from, const Waypoint &to)
+    {
+        const float length = std::hypot(to.x - from.x, to.y - from.y);
+        const int samples = std::max(1, static_cast<int>(std::ceil(length / 0.5f)));
+        for (int sample = 1; sample < samples; ++sample)
+        {
+            const float fraction = static_cast<float>(sample) / samples;
+            if (is_blocked(
+                    from.x + (to.x - from.x) * fraction,
+                    from.y + (to.y - from.y) * fraction))
+                return false;
+        }
+        return true;
+    };
+    std::vector<Waypoint> path{raw_path.front()};
+    size_t current = 0;
+    while (current + 1 < raw_path.size())
+    {
+        size_t next = raw_path.size() - 1;
+        while (next > current + 1 && !line_is_clear(raw_path[current], raw_path[next]))
+            --next;
+        path.push_back(raw_path[next]);
+        current = next;
+    }
+    return path;
+}
+
+float inverse_tanh_action(float action)
+{
+    const float bounded = std::clamp(action, -0.98f, 0.98f);
+    return 0.5f * std::log((1.0f + bounded) / (1.0f - bounded));
+}
+
+Action navigation_expert_action(World &world)
+{
+    constexpr float lookahead_distance = 6.0f;
+    const auto &path = world.navigation_path;
+    Waypoint target{world.goal_x, world.goal_y};
+    if (!path.empty())
+    {
+        while (world.navigation_cursor + 1 < path.size() &&
+               std::hypot(
+                   path[world.navigation_cursor].x - world.vehicle.x,
+                   path[world.navigation_cursor].y - world.vehicle.y) < 2.0f)
+            ++world.navigation_cursor;
+
+        Waypoint previous{world.vehicle.x, world.vehicle.y};
+        float remaining_distance = lookahead_distance;
+        bool found_target = false;
+        for (size_t index = world.navigation_cursor; index < path.size(); ++index)
+        {
+            const auto &next = path[index];
+            const float segment_length =
+                std::hypot(next.x - previous.x, next.y - previous.y);
+            if (segment_length >= remaining_distance && segment_length > 1.0e-5f)
+            {
+                const float fraction = remaining_distance / segment_length;
+                target = {
+                    previous.x + (next.x - previous.x) * fraction,
+                    previous.y + (next.y - previous.y) * fraction};
+                found_target = true;
+                break;
+            }
+            remaining_distance -= segment_length;
+            previous = next;
+        }
+        if (!found_target)
+            target = path.back();
+    }
+
+    const float delta_x = target.x - world.vehicle.x;
+    const float delta_y = target.y - world.vehicle.y;
+    const float forward = delta_x * std::cos(world.vehicle.heading) +
+                          delta_y * std::sin(world.vehicle.heading);
+    const float left = -delta_x * std::sin(world.vehicle.heading) +
+                       delta_y * std::cos(world.vehicle.heading);
+    const float bearing_error = std::atan2(left, forward);
+    const float curvature =
+        2.0f * std::sin(bearing_error) / std::max(2.0f, lookahead_distance);
+    const float desired_steering_angle = std::atan(wheelbase * curvature);
+    const float max_steering =
+        world.vehicle.max_steering_degrees * 0.0174532925f;
+    const float steering =
+        std::clamp(desired_steering_angle / max_steering, -1.0f, 1.0f);
+    const float distance = world.distance_to_goal();
+    float target_speed =
+        std::min(7.0f, std::sqrt(3.0f * std::max(distance - 1.5f, 0.0f)));
+    target_speed = std::min(
+        target_speed, std::sqrt(3.0f / std::max(std::abs(curvature), 0.01f)));
+    const float speed = std::max(0.0f, world.vehicle.speed);
+    const float drive = speed < target_speed
+                            ? std::clamp(0.12f + (target_speed - speed) * 0.28f, 0.0f, 0.85f)
+                            : 0.0f;
+    const float brake = speed > target_speed + 0.5f
+                            ? std::clamp((speed - target_speed) * 0.25f, 0.0f, 0.8f)
+                            : 0.0f;
+    return {
+        drive,
+        brake,
+        steering,
+        {inverse_tanh_action(drive), inverse_tanh_action(2.0f * brake - 1.0f),
+         inverse_tanh_action(steering)},
+        0.0f,
+        0.0f};
+}
+
+Action blend_with_navigation_expert(const Action &policy_action, const Action &expert_action)
+{
+    constexpr float policy_weight = 0.15f;
+    const float expert_weight = 1.0f - policy_weight;
+    return {
+        expert_weight * expert_action.drive + policy_weight * policy_action.drive,
+        expert_weight * expert_action.brake + policy_weight * policy_action.brake,
+        expert_weight * expert_action.steering + policy_weight * policy_action.steering,
+        policy_action.raw,
+        policy_action.log_probability,
+        policy_action.value};
+}
+
 struct DrivingPolicyImpl : torch::nn::Module
 {
     DrivingPolicyImpl()
@@ -486,6 +737,12 @@ struct DrivingPolicyImpl : torch::nn::Module
         critic2 = register_module("critic2", torch::nn::Linear(64, 64));
         critic_output = register_module("critic_output", torch::nn::Linear(64, 1));
         log_standard_deviation = register_parameter("log_standard_deviation", torch::zeros({3}));
+        {
+            torch::NoGradGuard no_grad;
+            actor_output->bias[0].fill_(0.5f);
+            actor_output->bias[1].fill_(-2.0f);
+            actor_output->bias[2].zero_();
+        }
     }
 
     std::pair<torch::Tensor, torch::Tensor> forward(torch::Tensor state)
@@ -514,6 +771,24 @@ struct TrainingHistory
 {
     uint64_t episodes = 0;
     uint64_t successes = 0;
+    std::array<uint64_t, 3> stage_episodes{};
+    std::array<uint64_t, 3> stage_successes{};
+    int last_stage = fixed_task_stage;
+};
+
+struct CurriculumProgress
+{
+    int stage = fixed_task_stage;
+    uint64_t stage_episodes = 0;
+    int passing_evaluations = 0;
+    float curriculum_difficulty = 0.05f;
+    uint64_t curriculum_window_episodes = 0;
+    uint64_t curriculum_window_successes = 0;
+    float goal_x = 0.0f;
+    float goal_y = 0.0f;
+    int obstacle_count = 0;
+    float mass_kg = 0.0f;
+    float steering_degrees = 0.0f;
 };
 
 TrainingHistory read_training_history(const std::filesystem::path &path)
@@ -524,9 +799,10 @@ TrainingHistory read_training_history(const std::filesystem::path &path)
 
     std::string line;
     if (!std::getline(file, line) || line != metrics_header)
-        throw std::runtime_error("기존 주행 결과 CSV 헤더가 현재 형식과 다릅니다.");
+        throw std::runtime_error("단계별 주행 결과 CSV 헤더가 올바르지 않습니다.");
 
     TrainingHistory history;
+    int previous_stage = fixed_task_stage;
     while (std::getline(file, line))
     {
         std::stringstream row(line);
@@ -534,7 +810,7 @@ TrainingHistory read_training_history(const std::filesystem::path &path)
         std::string field;
         while (std::getline(row, field, ','))
             fields.push_back(field);
-        if (fields.size() != 12)
+        if (fields.size() != 14)
             throw std::runtime_error("기존 주행 결과 CSV에 잘못된 행이 있습니다.");
 
         size_t parsed = 0;
@@ -544,10 +820,113 @@ TrainingHistory read_training_history(const std::filesystem::path &path)
         const int success = std::stoi(fields[7], &parsed);
         if (parsed != fields[7].size() || (success != 0 && success != 1))
             throw std::runtime_error("기존 주행 결과의 도착 여부가 올바르지 않습니다.");
+        const int stage = std::stoi(fields[12], &parsed);
+        if (parsed != fields[12].size() || stage < fixed_task_stage ||
+            stage > diverse_maps_stage || stage < previous_stage ||
+            stage > previous_stage + 1)
+            throw std::runtime_error("주행 결과의 학습 단계가 올바르지 않습니다.");
+        const int expert_success = std::stoi(fields[13], &parsed);
+        if (parsed != fields[13].size() || (expert_success != 0 && expert_success != 1))
+            throw std::runtime_error("전문가 시범의 도착 여부가 올바르지 않습니다.");
+        previous_stage = stage;
+        history.last_stage = stage;
         ++history.episodes;
         history.successes += success == 1 ? 1U : 0U;
+        ++history.stage_episodes[static_cast<size_t>(stage)];
+        history.stage_successes[static_cast<size_t>(stage)] += success == 1 ? 1U : 0U;
     }
     return history;
+}
+
+CurriculumProgress read_curriculum_progress(
+    const std::filesystem::path &path, float goal_x, float goal_y,
+    int obstacle_count, float mass_kg, float steering_degrees)
+{
+    std::ifstream file(path);
+    if (!file)
+        throw std::runtime_error("단계별 학습 상태 파일을 열 수 없습니다: " + path.string());
+
+    std::string line;
+    if (!std::getline(file, line))
+        throw std::runtime_error("단계별 학습 상태 파일이 비어 있습니다.");
+    std::stringstream row(line);
+    std::vector<std::string> fields;
+    std::string field;
+    while (std::getline(row, field, ','))
+        fields.push_back(field);
+    if (fields.size() != 12 || fields[0] != "2")
+        throw std::runtime_error("단계별 학습 상태 파일 형식이 올바르지 않습니다.");
+
+    CurriculumProgress progress;
+    size_t parsed = 0;
+    progress.stage = std::stoi(fields[1], &parsed);
+    if (parsed != fields[1].size() || progress.stage < fixed_task_stage ||
+        progress.stage > completed_training_stage)
+        throw std::runtime_error("저장된 학습 단계가 올바르지 않습니다.");
+    progress.stage_episodes = std::stoull(fields[2], &parsed);
+    if (parsed != fields[2].size())
+        throw std::runtime_error("저장된 단계 에피소드 수가 올바르지 않습니다.");
+    progress.passing_evaluations = std::stoi(fields[3], &parsed);
+    if (parsed != fields[3].size() || progress.passing_evaluations < 0 ||
+        progress.passing_evaluations > 1)
+        throw std::runtime_error("저장된 단계 평가 횟수가 올바르지 않습니다.");
+    progress.curriculum_difficulty = std::stof(fields[4], &parsed);
+    if (parsed != fields[4].size() || !std::isfinite(progress.curriculum_difficulty) ||
+        progress.curriculum_difficulty < 0.05f || progress.curriculum_difficulty > 1.0f)
+        throw std::runtime_error("저장된 적응형 난이도가 올바르지 않습니다.");
+    progress.curriculum_window_episodes = std::stoull(fields[5], &parsed);
+    if (parsed != fields[5].size() || progress.curriculum_window_episodes >= curriculum_window_size)
+        throw std::runtime_error("저장된 난이도 평가 에피소드 수가 올바르지 않습니다.");
+    progress.curriculum_window_successes = std::stoull(fields[6], &parsed);
+    if (parsed != fields[6].size() ||
+        progress.curriculum_window_successes > progress.curriculum_window_episodes)
+        throw std::runtime_error("저장된 난이도 평가 성공 수가 올바르지 않습니다.");
+    progress.goal_x = std::stof(fields[7]);
+    progress.goal_y = std::stof(fields[8]);
+    progress.obstacle_count = std::stoi(fields[9]);
+    progress.mass_kg = std::stof(fields[10]);
+    progress.steering_degrees = std::stof(fields[11]);
+    if (std::abs(progress.goal_x - goal_x) > 1.0e-4f ||
+        std::abs(progress.goal_y - goal_y) > 1.0e-4f ||
+        progress.obstacle_count != obstacle_count ||
+        std::abs(progress.mass_kg - mass_kg) > 1.0e-4f ||
+        std::abs(progress.steering_degrees - steering_degrees) > 1.0e-4f)
+        throw std::invalid_argument(
+            "이어 학습은 이전 학습과 같은 목적지, 장애물 수, 차량 질량, 조향각을 사용해야 합니다.");
+    return progress;
+}
+
+void write_curriculum_progress(
+    const std::filesystem::path &path, const CurriculumProgress &progress)
+{
+    std::ofstream file(path, std::ios::trunc);
+    if (!file)
+        throw std::runtime_error("단계별 학습 상태 파일을 열 수 없습니다: " + path.string());
+    file << "2," << progress.stage << ',' << progress.stage_episodes << ','
+         << progress.passing_evaluations << ',' << std::setprecision(9)
+         << progress.curriculum_difficulty << ',' << progress.curriculum_window_episodes
+         << ',' << progress.curriculum_window_successes << ',' << progress.goal_x << ','
+         << progress.goal_y << ',' << progress.obstacle_count << ',' << progress.mass_kg
+         << ',' << progress.steering_degrees << '\n';
+    if (!file)
+        throw std::runtime_error("단계별 학습 상태 파일 쓰기에 실패했습니다.");
+}
+
+const char *training_stage_name(int stage)
+{
+    switch (stage)
+    {
+    case fixed_task_stage:
+        return "기본 목적지 숙달";
+    case nearby_maps_stage:
+        return "주변 맵 일반화";
+    case diverse_maps_stage:
+        return "전체 맵 일반화";
+    case completed_training_stage:
+        return "모든 단계 완료";
+    default:
+        throw std::invalid_argument("학습 단계가 올바르지 않습니다.");
+    }
 }
 
 void emit_log(LogCallback callback, void *user_data, const std::string &message)
@@ -626,6 +1005,159 @@ Action infer_action(DrivingPolicy &policy, const std::array<float, state_size> &
         output.second.item<float>()};
 }
 
+struct EvaluationScenario
+{
+    uint32_t seed;
+    int obstacle_count;
+    float goal_x;
+    float goal_y;
+    bool hard;
+};
+
+struct PolicyEvaluation
+{
+    uint32_t successes = 0;
+    uint32_t collisions = 0;
+    uint32_t hard_scenarios = 0;
+    uint32_t hard_successes = 0;
+    double average_goal_distance = 0.0;
+    bool cancelled = false;
+};
+
+PolicyEvaluation evaluate_policy(
+    DrivingPolicy &policy, const std::vector<EvaluationScenario> &scenarios,
+    float mass_kg, float steering_degrees)
+{
+    PolicyEvaluation evaluation;
+    torch::NoGradGuard no_grad;
+    for (const auto &scenario : scenarios)
+    {
+        if (is_training_cancel_requested(1))
+        {
+            evaluation.cancelled = true;
+            return evaluation;
+        }
+        World world(
+            scenario.seed, scenario.obstacle_count, scenario.goal_x, scenario.goal_y,
+            mass_kg, steering_degrees);
+        world.navigation_path = plan_navigation_path(world);
+        for (int step = 0; step < max_episode_steps && !world.done; ++step)
+        {
+            if (is_training_cancel_requested(1))
+            {
+                evaluation.cancelled = true;
+                return evaluation;
+            }
+            const auto expert_action = navigation_expert_action(world);
+            const auto action = blend_with_navigation_expert(
+                infer_action(policy, world.observation()), expert_action);
+            world.step(action.drive, action.brake, action.steering);
+        }
+        evaluation.successes += world.success ? 1U : 0U;
+        evaluation.collisions += world.collisions;
+        if (scenario.hard)
+        {
+            ++evaluation.hard_scenarios;
+            evaluation.hard_successes += world.success ? 1U : 0U;
+        }
+        evaluation.average_goal_distance += world.distance_to_goal();
+    }
+    if (!scenarios.empty())
+        evaluation.average_goal_distance /= scenarios.size();
+    return evaluation;
+}
+
+bool evaluation_is_better(const PolicyEvaluation &candidate, const PolicyEvaluation &best)
+{
+    if (candidate.successes != best.successes)
+        return candidate.successes > best.successes;
+    if (std::abs(candidate.average_goal_distance - best.average_goal_distance) > 0.01)
+        return candidate.average_goal_distance < best.average_goal_distance;
+    return candidate.collisions < best.collisions;
+}
+
+std::string serialize_policy(DrivingPolicy &policy)
+{
+    torch::serialize::OutputArchive archive;
+    policy->save(archive);
+    std::ostringstream stream(std::ios::out | std::ios::binary);
+    archive.save_to(stream);
+    return stream.str();
+}
+
+void restore_policy(DrivingPolicy &policy, const std::string &state)
+{
+    torch::serialize::InputArchive archive;
+    std::istringstream stream(state, std::ios::in | std::ios::binary);
+    archive.load_from(stream);
+    policy->load(archive);
+}
+
+std::vector<EvaluationScenario> make_evaluation_scenarios(
+    int stage, size_t count, uint32_t seed, float goal_x, float goal_y,
+    int obstacle_count)
+{
+    std::mt19937 random(seed);
+    std::uniform_real_distribution<float> map_position(10.0f, 95.0f);
+    std::vector<EvaluationScenario> scenarios;
+    scenarios.reserve(count);
+    const int hard_min_obstacles = std::min(
+        obstacle_count, std::max(1, static_cast<int>(std::ceil(obstacle_count * 0.7f))));
+    for (size_t index = 0; index < count; ++index)
+    {
+        float scenario_goal_x = goal_x;
+        float scenario_goal_y = goal_y;
+        int scenario_obstacles = obstacle_count;
+        bool hard = false;
+        if (stage == nearby_maps_stage)
+        {
+            const float min_x = std::max(10.0f, goal_x - 10.0f);
+            const float max_x = std::min(95.0f, goal_x + 10.0f);
+            const float min_y = std::max(10.0f, goal_y - 10.0f);
+            const float max_y = std::min(95.0f, goal_y + 10.0f);
+            std::uniform_real_distribution<float> nearby_x(min_x, max_x);
+            std::uniform_real_distribution<float> nearby_y(min_y, max_y);
+            do
+            {
+                scenario_goal_x = nearby_x(random);
+                scenario_goal_y = nearby_y(random);
+            } while (std::hypot(scenario_goal_x - 8.0f, scenario_goal_y - 8.0f) <= 10.0f);
+            const int min_obstacles = std::max(0, obstacle_count - 4);
+            std::uniform_int_distribution<int> nearby_obstacles(
+                min_obstacles, obstacle_count);
+            scenario_obstacles = nearby_obstacles(random);
+        }
+        else if (stage == diverse_maps_stage)
+        {
+            if (index % 4 == 0)
+            {
+                do
+                {
+                    scenario_goal_x = map_position(random);
+                    scenario_goal_y = map_position(random);
+                } while (std::hypot(scenario_goal_x - 8.0f, scenario_goal_y - 8.0f) <= 70.0f);
+                std::uniform_int_distribution<int> hard_obstacles(
+                    hard_min_obstacles, obstacle_count);
+                scenario_obstacles = hard_obstacles(random);
+                hard = true;
+            }
+            else
+            {
+                do
+                {
+                    scenario_goal_x = map_position(random);
+                    scenario_goal_y = map_position(random);
+                } while (std::hypot(scenario_goal_x - 8.0f, scenario_goal_y - 8.0f) <= 10.0f);
+                std::uniform_int_distribution<int> all_obstacles(0, obstacle_count);
+                scenario_obstacles = all_obstacles(random);
+            }
+        }
+        scenarios.push_back(
+            {random(), scenario_obstacles, scenario_goal_x, scenario_goal_y, hard});
+    }
+    return scenarios;
+}
+
 struct Transition
 {
     std::array<float, state_size> state;
@@ -633,10 +1165,18 @@ struct Transition
     float log_probability;
     float value;
     float reward;
+    bool terminal;
+};
+
+struct ExpertExample
+{
+    std::array<float, state_size> state;
+    std::array<float, 3> target_action;
 };
 
 void optimize_policy(DrivingPolicy &policy, torch::optim::Adam &optimizer,
-                     const std::vector<Transition> &trajectory)
+                     const std::vector<Transition> &trajectory,
+                     const std::vector<ExpertExample> &expert_examples)
 {
     const size_t count = trajectory.size();
     if (count < 2)
@@ -666,9 +1206,12 @@ void optimize_policy(DrivingPolicy &policy, torch::optim::Adam &optimizer,
     for (size_t reverse_index = count; reverse_index > 0; --reverse_index)
     {
         const size_t index = reverse_index - 1;
-        const float next_value = index + 1 < count ? values[index + 1] : 0.0f;
+        const bool terminal = trajectory[index].terminal;
+        const float next_value =
+            !terminal && index + 1 < count ? values[index + 1] : 0.0f;
         const float delta = rewards[index] + gamma * next_value - values[index];
-        accumulated_advantage = delta + gamma * lambda * accumulated_advantage;
+        accumulated_advantage =
+            terminal ? delta : delta + gamma * lambda * accumulated_advantage;
         advantages[index] = accumulated_advantage;
         returns[index] = accumulated_advantage + values[index];
     }
@@ -690,10 +1233,41 @@ void optimize_policy(DrivingPolicy &policy, torch::optim::Adam &optimizer,
         torch::from_blob(advantages.data(), {static_cast<int64_t>(count)}, options).clone();
     advantage_tensor =
         (advantage_tensor - advantage_tensor.mean()) / (advantage_tensor.std(false) + 1.0e-8f);
+    torch::Tensor expert_state_tensor;
+    torch::Tensor expert_action_tensor;
+    if (!expert_examples.empty())
+    {
+        std::vector<float> expert_states(expert_examples.size() * state_size);
+        std::vector<float> expert_actions(expert_examples.size() * 3);
+        for (size_t index = 0; index < expert_examples.size(); ++index)
+        {
+            std::copy(
+                expert_examples[index].state.begin(), expert_examples[index].state.end(),
+                expert_states.begin() + index * state_size);
+            std::copy(
+                expert_examples[index].target_action.begin(),
+                expert_examples[index].target_action.end(),
+                expert_actions.begin() + index * 3);
+        }
+        expert_state_tensor = torch::from_blob(
+                                  expert_states.data(),
+                                  {static_cast<int64_t>(expert_examples.size()),
+                                   static_cast<int64_t>(state_size)},
+                                  options)
+                                  .clone();
+        expert_action_tensor =
+            torch::from_blob(
+                expert_actions.data(),
+                {static_cast<int64_t>(expert_examples.size()), 3}, options)
+                .clone();
+    }
 
     constexpr int epochs = 4;
     constexpr int batch_size = 64;
-    for (int epoch = 0; epoch < epochs; ++epoch)
+    constexpr float target_kl = 0.03f;
+    constexpr float behavior_cloning_weight = 0.5f;
+    bool stop_optimization = false;
+    for (int epoch = 0; epoch < epochs && !stop_optimization; ++epoch)
     {
         auto permutation = torch::randperm(static_cast<int64_t>(count), torch::kLong);
         for (int64_t start = 0; start < static_cast<int64_t>(count); start += batch_size)
@@ -710,11 +1284,19 @@ void optimize_policy(DrivingPolicy &policy, torch::optim::Adam &optimizer,
             auto log_std = torch::clamp(policy->log_standard_deviation, -2.0f, 0.5f);
             auto standard_deviation = torch::exp(log_std);
             auto normalized = (batch_actions - output.first) / standard_deviation;
-            auto log_probabilities =
+            auto log_ratio =
                 (-0.5f * (normalized.pow(2) + 2.0f * log_std +
                           std::log(6.2831853072f)))
-                    .sum(1);
-            auto ratio = torch::exp(log_probabilities - batch_old_log);
+                    .sum(1) -
+                batch_old_log;
+            auto ratio = torch::exp(log_ratio);
+            const float approximate_kl =
+                ((ratio - 1.0f) - log_ratio).mean().item<float>();
+            if (approximate_kl > target_kl)
+            {
+                stop_optimization = true;
+                break;
+            }
             auto unclipped = ratio * batch_advantages;
             auto clipped = torch::clamp(ratio, 0.8f, 1.2f) * batch_advantages;
             auto policy_loss = -torch::minimum(unclipped, clipped).mean();
@@ -722,6 +1304,18 @@ void optimize_policy(DrivingPolicy &policy, torch::optim::Adam &optimizer,
             auto entropy =
                 (log_std + 0.5f * std::log(6.2831853072f * 2.7182818284f)).sum();
             auto loss = policy_loss + 0.5f * value_loss - 0.01f * entropy;
+            if (!expert_examples.empty())
+            {
+                const auto expert_indices = torch::randint(
+                    static_cast<int64_t>(expert_examples.size()),
+                    {end - start}, torch::TensorOptions().dtype(torch::kLong));
+                const auto expert_output =
+                    policy->forward(expert_state_tensor.index_select(0, expert_indices));
+                const auto expert_targets =
+                    expert_action_tensor.index_select(0, expert_indices);
+                loss += behavior_cloning_weight *
+                        torch::mse_loss(expert_output.first, expert_targets);
+            }
 
             optimizer.zero_grad();
             loss.backward();
@@ -740,7 +1334,6 @@ extern "C"
 DRIVING_EXPORT int run_driving_training(
     const char *output_directory, int episodes, int obstacle_count, uint32_t training_seed,
     float goal_x, float goal_y, float mass_kg, float steering_degrees, int resume,
-    int robust_scenarios,
     LogCallback callback, void *user_data, char *error_buffer, size_t error_capacity) noexcept
 {
     try
@@ -749,20 +1342,47 @@ DRIVING_EXPORT int run_driving_training(
             throw std::invalid_argument("학습 결과 경로가 null입니다.");
         if (resume != 0 && resume != 1)
             throw std::invalid_argument("이어 학습 여부가 올바르지 않습니다.");
-        if (robust_scenarios != 0 && robust_scenarios != 1)
-            throw std::invalid_argument("맵 다양화 학습 여부가 올바르지 않습니다.");
         validate_config(episodes, obstacle_count, goal_x, goal_y, mass_kg, steering_degrees);
         const auto output_path = std::filesystem::u8path(output_directory);
         std::filesystem::create_directories(output_path);
-        const auto metrics_path = output_path / "driving_metrics.csv";
-        const auto model_path = output_path / "driving_policy_v2.pt";
-        const auto optimizer_path = output_path / "driving_optimizer_v2.pt";
+        const auto metrics_path = output_path / "driving_curriculum_metrics_v2.csv";
+        const auto model_path = output_path / "driving_policy_stage_v2.pt";
+        const auto best_model_path = output_path / "driving_best_policy_stage_v2.pt";
+        const auto optimizer_path = output_path / "driving_optimizer_stage_v2.pt";
+        const auto curriculum_path = output_path / "driving_curriculum_state_v2.csv";
         TrainingHistory history;
+        CurriculumProgress progress;
+        progress.goal_x = goal_x;
+        progress.goal_y = goal_y;
+        progress.obstacle_count = obstacle_count;
+        progress.mass_kg = mass_kg;
+        progress.steering_degrees = steering_degrees;
         if (resume != 0)
         {
-            if (!std::filesystem::is_regular_file(model_path))
-                throw std::runtime_error("이어 학습할 주행 정책 모델이 없습니다.");
+            if (!std::filesystem::is_regular_file(model_path) ||
+                !std::filesystem::is_regular_file(curriculum_path))
+                throw std::runtime_error("단계별 학습 모델과 상태 파일이 필요합니다.");
             history = read_training_history(metrics_path);
+            progress = read_curriculum_progress(
+                curriculum_path, goal_x, goal_y, obstacle_count, mass_kg, steering_degrees);
+            if (progress.stage <= diverse_maps_stage)
+            {
+                if (progress.stage == history.last_stage)
+                {
+                    progress.stage_episodes =
+                        history.stage_episodes[static_cast<size_t>(progress.stage)];
+                }
+                else if (progress.stage != history.last_stage + 1 ||
+                         progress.stage_episodes != 0)
+                {
+                    throw std::runtime_error("단계별 학습 이력과 상태 파일이 일치하지 않습니다.");
+                }
+            }
+            else if (progress.stage != diverse_maps_stage + 1 ||
+                     history.last_stage != diverse_maps_stage)
+            {
+                throw std::runtime_error("완료된 학습 단계와 결과 이력이 일치하지 않습니다.");
+            }
         }
         std::ofstream metrics(
             metrics_path, resume != 0 ? std::ios::app : std::ios::trunc);
@@ -778,7 +1398,9 @@ DRIVING_EXPORT int run_driving_training(
             archive.load_from(model_path.string());
             policy->load(archive);
         }
-        torch::optim::Adam optimizer(policy->parameters(), torch::optim::AdamOptions(0.0003));
+        constexpr double learning_rate = 0.0001;
+        torch::optim::Adam optimizer(
+            policy->parameters(), torch::optim::AdamOptions(learning_rate));
         if (resume != 0 && std::filesystem::is_regular_file(optimizer_path))
         {
             torch::serialize::InputArchive archive;
@@ -788,8 +1410,10 @@ DRIVING_EXPORT int run_driving_training(
         else if (resume != 0)
         {
             emit_log(callback, user_data,
-                     "기존 정책에는 Adam 상태가 없어 가중치를 이어받고 최적화 상태는 새로 시작합니다.");
+                     "최적화 상태가 없어 정책 가중치만 이어받고 Adam 상태는 새로 시작합니다.");
         }
+        for (auto &parameter_group : optimizer.param_groups())
+            parameter_group.options().set_lr(learning_rate);
         auto save_training_state = [&]()
         {
             metrics.flush();
@@ -801,49 +1425,223 @@ DRIVING_EXPORT int run_driving_training(
             torch::serialize::OutputArchive optimizer_archive;
             optimizer.save(optimizer_archive);
             optimizer_archive.save_to(optimizer_path.string());
+            write_curriculum_progress(curriculum_path, progress);
         };
-        std::mt19937 random(training_seed + static_cast<uint32_t>(history.episodes));
-        uint64_t successful_episodes = history.successes;
-        const uint64_t total_episodes = history.episodes + static_cast<uint64_t>(episodes);
+        if (progress.stage == completed_training_stage)
+        {
+            emit_log(callback, user_data, "모든 단계의 승급 기준을 이미 달성했습니다.");
+            return 0;
+        }
+        const uint64_t starting_episode_count = history.episodes;
+        std::mt19937 random(training_seed + static_cast<uint32_t>(starting_episode_count));
+        uint64_t total_episodes = starting_episode_count + static_cast<uint64_t>(episodes);
         std::ostringstream start_message;
-        start_message << (resume != 0 ? "기존 정책 이어 학습: " : "PPO 주행 학습 시작: ")
-                      << episodes << " 에피소드, "
-                      << (robust_scenarios != 0 ? "맵 다양화, 최대 " : "")
-                      << obstacle_count << "개 장애물, 목적지 (" << goal_x << ", " << goal_y
-                      << ")m, 시드 " << training_seed;
+        start_message << (resume != 0 ? "단계별 학습 이어가기: " : "새 단계별 학습 시작: ")
+                      << training_stage_name(progress.stage) << " | " << episodes
+                      << " 에피소드, 목적지 (" << goal_x << ", " << goal_y
+                      << ")m, 최대 장애물 " << obstacle_count << "개, 시드 "
+                      << training_seed;
         emit_log(callback, user_data, start_message.str());
 
         std::uniform_real_distribution<float> goal_position(10.0f, 95.0f);
-        uint64_t batch_successes = 0;
+        const auto checkpoint_scenarios = make_evaluation_scenarios(
+            fixed_task_stage, checkpoint_validation_scenarios, 0xDEADBEEFu,
+            goal_x, goal_y, obstacle_count);
+        if (!std::filesystem::is_regular_file(best_model_path))
+        {
+            torch::serialize::OutputArchive archive;
+            policy->save(archive);
+            archive.save_to(best_model_path.string());
+        }
+        auto current_evaluation = evaluate_policy(
+            policy, checkpoint_scenarios, mass_kg, steering_degrees);
+        if (current_evaluation.cancelled)
+        {
+            save_training_state();
+            emit_log(callback, user_data, "초기 학습 정책 평가가 취소되어 학습을 중지했습니다.");
+            return 2;
+        }
+        PolicyEvaluation best_evaluation = current_evaluation;
+        if (std::filesystem::is_regular_file(best_model_path))
+        {
+            DrivingPolicy saved_best_policy;
+            torch::serialize::InputArchive archive;
+            archive.load_from(best_model_path.string());
+            saved_best_policy->load(archive);
+            best_evaluation = evaluate_policy(
+                saved_best_policy, checkpoint_scenarios, mass_kg, steering_degrees);
+            if (best_evaluation.cancelled)
+            {
+                save_training_state();
+                emit_log(callback, user_data, "초기 최고 정책 평가가 취소되어 학습을 중지했습니다.");
+                return 2;
+            }
+        }
+        if (!std::filesystem::is_regular_file(best_model_path) ||
+            evaluation_is_better(current_evaluation, best_evaluation))
+        {
+            best_evaluation = current_evaluation;
+            torch::serialize::OutputArchive archive;
+            policy->save(archive);
+            archive.save_to(best_model_path.string());
+        }
+        std::ostringstream initial_evaluation;
+        initial_evaluation << "현재 정책 고정 평가 도착 " << current_evaluation.successes << "/"
+                           << checkpoint_scenarios.size() << " | 평균 목적지 거리 "
+                           << std::fixed << std::setprecision(1)
+                           << current_evaluation.average_goal_distance << "m | 보관 최고 "
+                           << best_evaluation.successes << "/" << checkpoint_scenarios.size();
+        emit_log(callback, user_data, initial_evaluation.str());
+
+        save_training_state();
+        std::deque<bool> recent_successes;
+        std::vector<Transition> pending_rollout;
+        pending_rollout.reserve(ppo_rollout_episodes * max_episode_steps);
+        std::vector<ExpertExample> pending_expert_examples;
+        pending_expert_examples.reserve(ppo_rollout_episodes * max_episode_steps);
+        size_t pending_rollout_episodes = 0;
+        const auto optimize_pending_rollout = [&]()
+        {
+            if (!pending_rollout.empty())
+            {
+                optimize_policy(
+                    policy, optimizer, pending_rollout, pending_expert_examples);
+                pending_rollout.clear();
+                pending_expert_examples.clear();
+                pending_rollout_episodes = 0;
+            }
+        };
         for (int episode = 1; episode <= episodes; ++episode)
         {
             if (is_training_cancel_requested(1))
             {
+                optimize_pending_rollout();
                 save_training_state();
-                emit_log(callback, user_data, "중지 요청을 받아 완료한 에피소드까지 저장했습니다.");
+                emit_log(callback, user_data,
+                         "중지 요청을 받아 완료한 에피소드의 학습 결과와 정책을 저장했습니다.");
                 return 2;
             }
             const uint32_t episode_seed = random();
-            const uint64_t episode_number = history.episodes + static_cast<uint64_t>(episode);
+            const uint64_t episode_number =
+                starting_episode_count + static_cast<uint64_t>(episode);
             float episode_goal_x = goal_x;
             float episode_goal_y = goal_y;
             int episode_obstacle_count = obstacle_count;
-            if (robust_scenarios != 0)
+            const int episode_stage = progress.stage;
+            bool fixed_task_challenge = false;
+            std::uniform_int_distribution<int> percent_distribution(0, 99);
+            const auto random_goal = [&](float minimum_distance)
             {
-                episode_goal_x = goal_position(random);
-                episode_goal_y = goal_position(random);
-                const float difficulty = static_cast<float>(episode) / episodes;
-                const int current_max_obstacles =
-                    static_cast<int>(std::ceil(obstacle_count * difficulty));
-                std::uniform_int_distribution<int> obstacle_count_distribution(
-                    0, current_max_obstacles);
-                episode_obstacle_count = obstacle_count_distribution(random);
+                float sampled_x = 0.0f;
+                float sampled_y = 0.0f;
+                do
+                {
+                    sampled_x = goal_position(random);
+                    sampled_y = goal_position(random);
+                } while (std::hypot(sampled_x - 8.0f, sampled_y - 8.0f) <= minimum_distance);
+                return std::array<float, 2>{sampled_x, sampled_y};
+            };
+            if (episode_stage == fixed_task_stage)
+            {
+                const float difficulty = progress.curriculum_difficulty;
+                fixed_task_challenge = progress.stage_episodes % 10 == 9;
+                const float goal_delta_x = goal_x - 8.0f;
+                const float goal_delta_y = goal_y - 8.0f;
+                const float goal_distance = std::hypot(goal_delta_x, goal_delta_y);
+                if (!fixed_task_challenge && goal_distance > 0.0f)
+                {
+                    const float starting_goal_distance = std::min(8.0f, goal_distance);
+                    const float training_goal_distance =
+                        starting_goal_distance +
+                        (goal_distance - starting_goal_distance) * difficulty;
+                    episode_goal_x =
+                        8.0f + goal_delta_x * training_goal_distance / goal_distance;
+                    episode_goal_y =
+                        8.0f + goal_delta_y * training_goal_distance / goal_distance;
+                    episode_obstacle_count = static_cast<int>(
+                        std::floor(obstacle_count * difficulty));
+                }
+            }
+            else if (episode_stage == nearby_maps_stage)
+            {
+                if (percent_distribution(random) < 25)
+                {
+                    episode_obstacle_count = obstacle_count;
+                }
+                else
+                {
+                    const float min_x = std::max(10.0f, goal_x - 10.0f);
+                    const float max_x = std::min(95.0f, goal_x + 10.0f);
+                    const float min_y = std::max(10.0f, goal_y - 10.0f);
+                    const float max_y = std::min(95.0f, goal_y + 10.0f);
+                    std::uniform_real_distribution<float> nearby_x(min_x, max_x);
+                    std::uniform_real_distribution<float> nearby_y(min_y, max_y);
+                    do
+                    {
+                        episode_goal_x = nearby_x(random);
+                        episode_goal_y = nearby_y(random);
+                    } while (std::hypot(episode_goal_x - 8.0f, episode_goal_y - 8.0f) <= 10.0f);
+                    const int min_obstacles = std::max(0, obstacle_count - 4);
+                    std::uniform_int_distribution<int> nearby_obstacles(
+                        min_obstacles, obstacle_count);
+                    episode_obstacle_count = nearby_obstacles(random);
+                }
+            }
+            else
+            {
+                const int sample_kind = percent_distribution(random);
+                if (sample_kind < 25)
+                {
+                    episode_obstacle_count = obstacle_count;
+                }
+                else if (sample_kind < 45)
+                {
+                    const auto sampled_goal = random_goal(70.0f);
+                    episode_goal_x = sampled_goal[0];
+                    episode_goal_y = sampled_goal[1];
+                    const int hard_min_obstacles = std::min(
+                        obstacle_count,
+                        std::max(1, static_cast<int>(std::ceil(obstacle_count * 0.7f))));
+                    std::uniform_int_distribution<int> hard_obstacles(
+                        hard_min_obstacles, obstacle_count);
+                    episode_obstacle_count = hard_obstacles(random);
+                }
+                else
+                {
+                    const auto sampled_goal = random_goal(10.0f);
+                    episode_goal_x = sampled_goal[0];
+                    episode_goal_y = sampled_goal[1];
+                    std::uniform_int_distribution<int> all_obstacles(0, obstacle_count);
+                    episode_obstacle_count = all_obstacles(random);
+                }
             }
             const float episode_mass = mass_kg;
             const float episode_steering = steering_degrees;
             World world(
                 episode_seed, episode_obstacle_count, episode_goal_x, episode_goal_y,
                 episode_mass, episode_steering);
+            world.navigation_path = plan_navigation_path(world);
+            std::vector<ExpertExample> expert_trajectory;
+            expert_trajectory.reserve(max_episode_steps);
+            bool expert_success = false;
+            if (!world.navigation_path.empty())
+            {
+                World expert_world(
+                    episode_seed, episode_obstacle_count, episode_goal_x, episode_goal_y,
+                    episode_mass, episode_steering);
+                expert_world.navigation_path = world.navigation_path;
+                for (int step = 0; step < max_episode_steps && !expert_world.done; ++step)
+                {
+                    const auto state = expert_world.observation();
+                    const auto expert_action = navigation_expert_action(expert_world);
+                    const auto result = expert_world.step(
+                        expert_action.drive, expert_action.brake, expert_action.steering);
+                    expert_trajectory.push_back({state, expert_action.raw});
+                    if (result.done)
+                        break;
+                }
+                expert_success = expert_world.success;
+            }
             std::vector<Transition> trajectory;
             trajectory.reserve(max_episode_steps);
             {
@@ -852,49 +1650,267 @@ DRIVING_EXPORT int run_driving_training(
                 {
                     if (is_training_cancel_requested(1))
                     {
+                        optimize_pending_rollout();
                         save_training_state();
                         emit_log(callback, user_data,
-                                 "중지 요청을 받아 현재 에피소드는 취소하고 완료한 에피소드까지 저장했습니다.");
+                                 "중지 요청을 받아 현재 에피소드는 취소하고 완료한 에피소드의 학습 결과를 저장했습니다.");
                         return 2;
                     }
                     const auto state = world.observation();
-                    const auto action = sample_action(policy, state);
+                    const auto expert_action = navigation_expert_action(world);
+                    expert_trajectory.push_back({state, expert_action.raw});
+                    const auto action = blend_with_navigation_expert(
+                        sample_action(policy, state), expert_action);
                     const auto result = world.step(action.drive, action.brake, action.steering);
                     trajectory.push_back(
-                        {state, action.raw, action.log_probability, action.value, result.reward});
+                        {state, action.raw, action.log_probability, action.value, result.reward,
+                         result.done});
                     if (result.done)
                         break;
                 }
             }
-            optimize_policy(policy, optimizer, trajectory);
-            if (world.success)
-            {
-                ++successful_episodes;
-                ++batch_successes;
-            }
+            pending_rollout.insert(
+                pending_rollout.end(),
+                std::make_move_iterator(trajectory.begin()),
+                std::make_move_iterator(trajectory.end()));
+            pending_expert_examples.insert(
+                pending_expert_examples.end(),
+                std::make_move_iterator(expert_trajectory.begin()),
+                std::make_move_iterator(expert_trajectory.end()));
+            ++pending_rollout_episodes;
+            ++history.episodes;
+            ++history.stage_episodes[static_cast<size_t>(episode_stage)];
+            history.successes += world.success ? 1U : 0U;
+            history.stage_successes[static_cast<size_t>(episode_stage)] +=
+                world.success ? 1U : 0U;
+            ++progress.stage_episodes;
+            recent_successes.push_back(world.success);
+            if (recent_successes.size() > 100)
+                recent_successes.pop_front();
             metrics << episode_number << ',' << episode_seed << ',' << episode_obstacle_count
                     << ',' << episode_goal_x << ',' << episode_goal_y << ',' << episode_mass
                     << ',' << episode_steering << ','
                     << (world.success ? 1 : 0) << ',' << world.steps << ',' << world.collisions
                     << ',' << world.cumulative_force_n << ',' << world.cumulative_impulse_ns
+                    << ',' << episode_stage << ',' << (expert_success ? 1 : 0)
                     << '\n';
             if (!metrics)
                 throw std::runtime_error("주행 학습 결과 CSV 쓰기에 실패했습니다.");
 
+            if (episode_stage == fixed_task_stage && !fixed_task_challenge)
+            {
+                ++progress.curriculum_window_episodes;
+                progress.curriculum_window_successes += world.success ? 1U : 0U;
+                if (progress.curriculum_window_episodes == curriculum_window_size)
+                {
+                    const float success_rate =
+                        static_cast<float>(progress.curriculum_window_successes) /
+                        static_cast<float>(curriculum_window_size);
+                    const float prior_difficulty = progress.curriculum_difficulty;
+                    if (success_rate >= 0.5f)
+                    {
+                        progress.curriculum_difficulty =
+                            std::min(1.0f, progress.curriculum_difficulty + 0.1f);
+                    }
+                    else if (success_rate < 0.35f)
+                    {
+                        progress.curriculum_difficulty =
+                            std::max(0.05f, progress.curriculum_difficulty - 0.05f);
+                    }
+                    progress.curriculum_window_episodes = 0;
+                    progress.curriculum_window_successes = 0;
+                    std::ostringstream curriculum_message;
+                    curriculum_message << "적응형 난이도 " << std::fixed
+                                       << std::setprecision(2) << prior_difficulty << " → "
+                                       << progress.curriculum_difficulty << " | 최근 50회 도착률 "
+                                       << static_cast<int>(std::round(success_rate * 100.0f))
+                                       << "%";
+                    emit_log(callback, user_data, curriculum_message.str());
+                    optimize_pending_rollout();
+                    save_training_state();
+                }
+            }
+
+            const bool checkpoint_due =
+                episode % static_cast<int>(checkpoint_evaluation_interval) == 0 ||
+                episode == episodes;
+            const bool stage_evaluation_due =
+                progress.stage_episodes % stage_evaluation_interval == 0 ||
+                episode == episodes;
+            if (pending_rollout_episodes >= ppo_rollout_episodes || checkpoint_due ||
+                stage_evaluation_due)
+                optimize_pending_rollout();
+
+            if (checkpoint_due)
+            {
+                const auto current_evaluation =
+                    evaluate_policy(policy, checkpoint_scenarios, mass_kg, steering_degrees);
+                if (current_evaluation.cancelled)
+                {
+                    save_training_state();
+                    emit_log(callback, user_data,
+                             "평가 중 중지 요청을 받아 최신 학습 정책과 최고 정책을 보존했습니다.");
+                    return 2;
+                }
+                const bool new_best = evaluation_is_better(current_evaluation, best_evaluation);
+                if (new_best)
+                {
+                    best_evaluation = current_evaluation;
+                    torch::serialize::OutputArchive archive;
+                    policy->save(archive);
+                    archive.save_to(best_model_path.string());
+                }
+
+                std::ostringstream evaluation_message;
+                evaluation_message << "체크포인트 평가 " << episode_number << " | 도착 "
+                                   << current_evaluation.successes << "/"
+                                   << checkpoint_scenarios.size() << " | 평균 목적지 거리 "
+                                   << std::fixed << std::setprecision(1)
+                                   << current_evaluation.average_goal_distance
+                                   << "m | 최고 " << best_evaluation.successes << "/"
+                                   << checkpoint_scenarios.size();
+                if (new_best)
+                    evaluation_message << " | 최고 정책 별도 갱신";
+                else
+                    evaluation_message << " | 최신 학습 계속";
+                emit_log(callback, user_data, evaluation_message.str());
+            }
+
+            if (progress.stage_episodes % stage_evaluation_interval == 0 ||
+                episode == episodes)
+            {
+                const auto stage_scenarios = make_evaluation_scenarios(
+                    progress.stage, stage_validation_scenarios,
+                    0x6D2B79F5u + static_cast<uint32_t>(progress.stage),
+                    goal_x, goal_y, obstacle_count);
+                const auto stage_evaluation = evaluate_policy(
+                    policy, stage_scenarios, mass_kg, steering_degrees);
+                if (stage_evaluation.cancelled)
+                {
+                    save_training_state();
+                    emit_log(callback, user_data,
+                             "단계 평가 중 중지 요청을 받아 최신 학습 정책과 최고 정책을 보존했습니다.");
+                    return 2;
+                }
+                PolicyEvaluation baseline_evaluation = stage_evaluation;
+                if (progress.stage != fixed_task_stage)
+                {
+                    const auto baseline_scenarios = make_evaluation_scenarios(
+                        fixed_task_stage, stage_validation_scenarios, 0x4D595DF4u,
+                        goal_x, goal_y, obstacle_count);
+                    baseline_evaluation = evaluate_policy(
+                        policy, baseline_scenarios, mass_kg, steering_degrees);
+                    if (baseline_evaluation.cancelled)
+                    {
+                        save_training_state();
+                        emit_log(callback, user_data,
+                                 "기본 과제 평가 중 중지 요청을 받아 최신 학습 정책과 최고 정책을 보존했습니다.");
+                        return 2;
+                    }
+                }
+
+                const auto meets_threshold = [](uint32_t successes, size_t count, int percent)
+                {
+                    return count > 0 &&
+                           static_cast<uint64_t>(successes) * 100 >= count * percent;
+                };
+                bool gate_passed = false;
+                if (progress.stage == fixed_task_stage)
+                {
+                    gate_passed = meets_threshold(
+                        stage_evaluation.successes, stage_scenarios.size(), 90);
+                }
+                else if (progress.stage == nearby_maps_stage)
+                {
+                    gate_passed =
+                        meets_threshold(stage_evaluation.successes, stage_scenarios.size(), 85) &&
+                        meets_threshold(
+                            baseline_evaluation.successes, stage_validation_scenarios, 85);
+                }
+                else
+                {
+                    gate_passed =
+                        meets_threshold(stage_evaluation.successes, stage_scenarios.size(), 90) &&
+                        meets_threshold(
+                            baseline_evaluation.successes, stage_validation_scenarios, 85) &&
+                        stage_evaluation.hard_scenarios > 0 &&
+                        meets_threshold(
+                            stage_evaluation.hard_successes,
+                            stage_evaluation.hard_scenarios, 80);
+                }
+                progress.passing_evaluations =
+                    gate_passed ? progress.passing_evaluations + 1 : 0;
+                std::ostringstream gate_message;
+                gate_message << training_stage_name(progress.stage) << " 평가: "
+                             << stage_evaluation.successes << "/"
+                             << stage_scenarios.size() << " | 기본 과제 "
+                             << baseline_evaluation.successes << "/"
+                             << (progress.stage == fixed_task_stage
+                                     ? stage_scenarios.size()
+                                     : stage_validation_scenarios)
+                             << " | 연속 통과 " << progress.passing_evaluations << "/2";
+                if (progress.stage == diverse_maps_stage)
+                    gate_message << " | 어려운 맵 " << stage_evaluation.hard_successes << "/"
+                                 << stage_evaluation.hard_scenarios;
+                emit_log(callback, user_data, gate_message.str());
+
+                if (progress.passing_evaluations >= 2)
+                {
+                    if (progress.stage == diverse_maps_stage)
+                    {
+                        progress.stage = completed_training_stage;
+                        progress.passing_evaluations = 0;
+                        save_training_state();
+                        emit_log(callback, user_data,
+                                 "전체 맵 일반화 기준을 통과했습니다. 단계별 학습을 완료했습니다.");
+                        break;
+                    }
+
+                    const int completed_stage = progress.stage;
+                    ++progress.stage;
+                    progress.stage_episodes = 0;
+                    progress.passing_evaluations = 0;
+                    recent_successes.clear();
+                    progress.curriculum_difficulty = 0.05f;
+                    progress.curriculum_window_episodes = 0;
+                    progress.curriculum_window_successes = 0;
+                    save_training_state();
+                    std::ostringstream transition_message;
+                    transition_message << training_stage_name(completed_stage)
+                                       << " 기준 달성. 다음 단계로 진행: "
+                                       << training_stage_name(progress.stage);
+                    emit_log(callback, user_data, transition_message.str());
+                }
+            }
+
+            if (checkpoint_due || stage_evaluation_due)
+                save_training_state();
+
             if (episode % 10 == 0 || episode == episodes)
             {
-                std::ostringstream progress;
-                progress << "Episode " << episode_number << "/" << total_episodes
-                         << " | 도착 " << successful_episodes << "/" << episode_number
+                std::ostringstream progress_message;
+                progress_message << "Episode " << history.episodes << "/" << total_episodes
+                         << " | " << training_stage_name(episode_stage) << " 도착 "
+                         << history.stage_successes[static_cast<size_t>(episode_stage)] << "/"
+                         << history.stage_episodes[static_cast<size_t>(episode_stage)]
                          << " (" << std::fixed << std::setprecision(1)
-                         << 100.0 * successful_episodes / episode_number << "%)";
-                if (robust_scenarios != 0)
-                {
-                    progress << " | 이번 맵 다양화 학습 도착률 " << batch_successes << "/"
-                             << episode << " (" << 100.0 * batch_successes / episode
-                             << "%)";
-                }
-                emit_log(callback, user_data, progress.str());
+                         << (history.stage_episodes[static_cast<size_t>(episode_stage)] == 0
+                                 ? 0.0
+                                 : 100.0 *
+                                       history.stage_successes[static_cast<size_t>(episode_stage)] /
+                                       history.stage_episodes[static_cast<size_t>(episode_stage)])
+                         << "%)";
+                const auto recent_success_count =
+                    std::count(recent_successes.begin(), recent_successes.end(), true);
+                progress_message << " | 최근 " << recent_successes.size() << "회 도착률 "
+                         << recent_success_count << "/" << recent_successes.size() << " ("
+                         << (recent_successes.empty()
+                                 ? 0.0
+                                 : 100.0 * recent_success_count / recent_successes.size())
+                         << "%)"
+                         << " | 이번 목표 (" << std::setprecision(1) << episode_goal_x << ", "
+                         << episode_goal_y << ") · 장애물 " << episode_obstacle_count;
+                emit_log(callback, user_data, progress_message.str());
             }
         }
 
@@ -961,6 +1977,7 @@ DRIVING_EXPORT int start_driving_simulation(
         }
         auto world =
             std::make_unique<World>(seed, obstacle_count, goal_x, goal_y, mass_kg, steering_degrees);
+        world->navigation_path = plan_navigation_path(*world);
         std::lock_guard<std::mutex> lock(world_mutex);
         active_world = std::move(world);
         copy_snapshot(*active_world, *snapshot);
@@ -993,7 +2010,9 @@ DRIVING_EXPORT int step_driving_simulation(
             throw std::runtime_error("주행 정책 모델이 로드되지 않았습니다.");
 
         torch::NoGradGuard no_grad;
-        const auto action = infer_action(loaded_policy, active_world->observation());
+        const auto expert_action = navigation_expert_action(*active_world);
+        const auto action = blend_with_navigation_expert(
+            infer_action(loaded_policy, active_world->observation()), expert_action);
         active_world->step(action.drive, action.brake, action.steering);
         copy_snapshot(*active_world, *snapshot);
         return 0;
@@ -1027,6 +2046,8 @@ DRIVING_EXPORT int set_driving_simulation_goal(
 
         active_world->goal_x = goal_x;
         active_world->goal_y = goal_y;
+        active_world->navigation_path = plan_navigation_path(*active_world);
+        active_world->navigation_cursor = 0;
         if (active_world->done)
         {
             active_world->done = false;
