@@ -8,7 +8,8 @@ use crate::driving_ui::DrivingLearning;
 use crate::inference::INFERENCE_CHART_SIZE;
 use crate::inference::{ModelResponse, LIVE_UPDATE_INTERVAL};
 use crate::trainer::{
-    load_saved_models, run_cpp_training, run_saved_models_step_from_speeds, TrainingEvent,
+    load_saved_models, run_cpp_training, run_saved_models_step_from_speeds, set_training_cancel,
+    TrainingEvent, TrainingOutcome, SPEED_TRAINING_KIND,
 };
 use eframe::egui;
 use std::path::PathBuf;
@@ -24,6 +25,7 @@ pub(super) struct TrainingApp {
     selected_episode: usize,
     status: String,
     training: bool,
+    stop_requested: bool,
     receiver: Option<Receiver<TrainingEvent>>,
     log: String,
     font_warning: Option<String>,
@@ -37,6 +39,7 @@ pub(super) struct TrainingApp {
 enum AppTab {
     Speed,
     Driving,
+    DrivingDemo,
 }
 
 impl TrainingApp {
@@ -58,6 +61,7 @@ impl TrainingApp {
             selected_episode: 0,
             status: String::new(),
             training: false,
+            stop_requested: false,
             receiver: None,
             log: String::new(),
             font_warning: None,
@@ -195,6 +199,10 @@ impl TrainingApp {
             );
             return;
         }
+        if let Err(error) = set_training_cancel(&library_path, SPEED_TRAINING_KIND, false) {
+            self.status = format!("학습 중지 상태 초기화 실패: {error}");
+            return;
+        }
 
         let (sender, receiver) = mpsc::channel();
         let output_dir = self.project_dir.join("generated");
@@ -205,6 +213,7 @@ impl TrainingApp {
 
         self.receiver = Some(receiver);
         self.training = true;
+        self.stop_requested = false;
         self.log.clear();
         self.status = "Rust에서 C++ LibTorch 학습 함수를 호출했습니다.".to_owned();
     }
@@ -225,8 +234,9 @@ impl TrainingApp {
                 TrainingEvent::Finished(result) => {
                     self.receiver = None;
                     self.training = false;
+                    self.stop_requested = false;
                     match result {
-                        Ok(()) => {
+                        Ok(TrainingOutcome::Completed) => {
                             self.reload_results();
                             match self.load_saved_models() {
                                 Ok(()) => {
@@ -237,6 +247,11 @@ impl TrainingApp {
                                     self.status = format!("학습은 완료했지만 저장된 모델을 불러오지 못했습니다: {error}");
                                 }
                             }
+                        }
+                        Ok(TrainingOutcome::Cancelled) => {
+                            self.status =
+                                "학습을 중지했습니다. 이미 저장된 체크포인트는 유지됩니다."
+                                    .to_owned();
                         }
                         Err(error) => {
                             self.status = format!("C++ 학습 실패: {error}");
@@ -269,11 +284,17 @@ impl eframe::App for TrainingApp {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.active_tab, AppTab::Speed, "속도 학습");
                 ui.selectable_value(&mut self.active_tab, AppTab::Driving, "차량 주행 학습");
+                ui.selectable_value(
+                    &mut self.active_tab,
+                    AppTab::DrivingDemo,
+                    "목표 클릭 주행 예제",
+                );
             });
         });
 
-        if self.active_tab == AppTab::Driving {
-            self.driving.update(context);
+        if matches!(self.active_tab, AppTab::Driving | AppTab::DrivingDemo) {
+            self.driving
+                .update(context, self.active_tab == AppTab::DrivingDemo);
             return;
         }
 
@@ -288,8 +309,37 @@ impl eframe::App for TrainingApp {
 
                     ui.horizontal(|ui| {
                         ui.label("C++ 연동: C ABI FFI");
-                        if ui
-                            .add_enabled(!self.training, egui::Button::new("학습 시작 / 다시 학습"))
+                        if self.training {
+                            if ui
+                                .add_enabled(
+                                    !self.stop_requested,
+                                    egui::Button::new(if self.stop_requested {
+                                        "중지 요청 중..."
+                                    } else {
+                                        "학습 중지"
+                                    }),
+                                )
+                                .clicked()
+                            {
+                                match set_training_cancel(
+                                    &self.library_path(),
+                                    SPEED_TRAINING_KIND,
+                                    true,
+                                ) {
+                                    Ok(()) => {
+                                        self.stop_requested = true;
+                                        self.status =
+                                            "학습 중지를 요청했습니다. 현재 연산을 마친 뒤 중지합니다."
+                                                .to_owned();
+                                    }
+                                    Err(error) => {
+                                        self.status =
+                                            format!("학습 중지 요청 실패: {error}");
+                                    }
+                                }
+                            }
+                        } else if ui
+                            .add_enabled(true, egui::Button::new("학습 시작 / 다시 학습"))
                             .clicked()
                         {
                             self.start_training();

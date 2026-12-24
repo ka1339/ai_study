@@ -9,9 +9,17 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 
 pub(super) enum TrainingEvent {
     Progress(String),
-    Finished(Result<(), String>),
+    Finished(Result<TrainingOutcome, String>),
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TrainingOutcome {
+    Completed,
+    Cancelled,
+}
+pub(super) const SPEED_TRAINING_KIND: i32 = 0;
+pub(super) const DRIVING_TRAINING_KIND: i32 = 1;
 type TrainingLogCallback = extern "C" fn(*const c_char, *mut c_void);
+type SetTrainingCancel = unsafe extern "C" fn(i32, i32) -> i32;
 type RunTraining = unsafe extern "C" fn(
     *const c_char,
     TrainingLogCallback,
@@ -32,6 +40,7 @@ type RunDrivingTraining = unsafe extern "C" fn(
     f32,
     f32,
     i32,
+    i32,
     TrainingLogCallback,
     *mut c_void,
     *mut c_char,
@@ -50,6 +59,8 @@ type StartDrivingSimulation = unsafe extern "C" fn(
     usize,
 ) -> i32;
 type StepDrivingSimulation = unsafe extern "C" fn(*mut DrivingSnapshot, *mut c_char, usize) -> i32;
+type SetDrivingSimulationGoal =
+    unsafe extern "C" fn(f32, f32, *mut DrivingSnapshot, *mut c_char, usize) -> i32;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -64,6 +75,7 @@ pub(super) struct DrivingSnapshot {
     pub(super) goal_x: f32,
     pub(super) goal_y: f32,
     pub(super) throttle: f32,
+    pub(super) reverse: f32,
     pub(super) brake: f32,
     pub(super) steering: f32,
     pub(super) collision_force_n: f32,
@@ -92,6 +104,7 @@ impl Default for DrivingSnapshot {
             goal_x: 0.0,
             goal_y: 0.0,
             throttle: 0.0,
+            reverse: 0.0,
             brake: 0.0,
             steering: 0.0,
             collision_force_n: 0.0,
@@ -149,7 +162,7 @@ pub(super) fn run_cpp_training(
     library_path: &Path,
     output_dir: &Path,
     sender: &Sender<TrainingEvent>,
-) -> Result<(), String> {
+) -> Result<TrainingOutcome, String> {
     let run_training = {
         let library = load_trainer_library(library_path)?;
         unsafe {
@@ -175,17 +188,43 @@ pub(super) fn run_cpp_training(
             error_buffer.len(),
         )
     };
+    match result {
+        0 => Ok(TrainingOutcome::Completed),
+        2 => Ok(TrainingOutcome::Cancelled),
+        _ => {
+            let error = unsafe { CStr::from_ptr(error_buffer.as_ptr()) }.to_string_lossy();
+            if error.is_empty() {
+                Err(format!(
+                    "C++ 학습 함수가 오류 코드 {result}를 반환했습니다."
+                ))
+            } else {
+                Err(error.into_owned())
+            }
+        }
+    }
+}
+
+pub(super) fn set_training_cancel(
+    library_path: &Path,
+    training_kind: i32,
+    cancelled: bool,
+) -> Result<(), String> {
+    let set_cancel = {
+        let library = load_trainer_library(library_path)?;
+        unsafe {
+            library
+                .as_ref()
+                .expect("trainer library initialized")
+                .get::<SetTrainingCancel>(b"set_training_cancel\0")
+                .map(|symbol| *symbol)
+        }
+        .map_err(|error| format!("학습 중지 함수 연결 실패: {error}"))?
+    };
+    let result = unsafe { set_cancel(training_kind, i32::from(cancelled)) };
     if result == 0 {
         Ok(())
     } else {
-        let error = unsafe { CStr::from_ptr(error_buffer.as_ptr()) }.to_string_lossy();
-        if error.is_empty() {
-            Err(format!(
-                "C++ 학습 함수가 오류 코드 {result}를 반환했습니다."
-            ))
-        } else {
-            Err(error.into_owned())
-        }
+        Err(format!("학습 중지 상태 설정에 실패했습니다: {result}"))
     }
 }
 
@@ -200,8 +239,9 @@ pub(super) fn run_driving_training(
     mass_kg: f32,
     steering_degrees: f32,
     resume: bool,
+    robust_scenarios: bool,
     sender: &Sender<TrainingEvent>,
-) -> Result<(), String> {
+) -> Result<TrainingOutcome, String> {
     let run_training = {
         let library = load_trainer_library(library_path)?;
         unsafe {
@@ -228,16 +268,17 @@ pub(super) fn run_driving_training(
             mass_kg,
             steering_degrees,
             i32::from(resume),
+            i32::from(robust_scenarios),
             on_training_log,
             sender_ptr,
             error_buffer.as_mut_ptr(),
             error_buffer.len(),
         )
     };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(read_ffi_error(&error_buffer, result))
+    match result {
+        0 => Ok(TrainingOutcome::Completed),
+        2 => Ok(TrainingOutcome::Cancelled),
+        _ => Err(read_ffi_error(&error_buffer, result)),
     }
 }
 
@@ -335,6 +376,40 @@ pub(super) fn step_driving_simulation(
     let mut error_buffer = vec![0_i8; 2048];
     let result =
         unsafe { step_simulation(&mut snapshot, error_buffer.as_mut_ptr(), error_buffer.len()) };
+    if result == 0 {
+        Ok(snapshot)
+    } else {
+        Err(read_ffi_error(&error_buffer, result))
+    }
+}
+
+pub(super) fn set_driving_simulation_goal(
+    library_path: &Path,
+    mut snapshot: DrivingSnapshot,
+    goal_x: f32,
+    goal_y: f32,
+) -> Result<DrivingSnapshot, String> {
+    let set_goal = {
+        let library = load_trainer_library(library_path)?;
+        unsafe {
+            library
+                .as_ref()
+                .expect("trainer library initialized")
+                .get::<SetDrivingSimulationGoal>(b"set_driving_simulation_goal\0")
+                .map(|symbol| *symbol)
+        }
+        .map_err(|error| format!("목적지 변경 함수 연결 실패: {error}"))?
+    };
+    let mut error_buffer = vec![0_i8; 2048];
+    let result = unsafe {
+        set_goal(
+            goal_x,
+            goal_y,
+            &mut snapshot,
+            error_buffer.as_mut_ptr(),
+            error_buffer.len(),
+        )
+    };
     if result == 0 {
         Ok(snapshot)
     } else {

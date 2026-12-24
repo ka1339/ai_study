@@ -1,6 +1,7 @@
 #include <torch/torch.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <iomanip>
@@ -20,6 +21,29 @@
 #endif
 
 using TrainingLogCallback = void (*)(const char *, void *);
+
+static std::array<std::atomic<bool>, 2> training_cancel_flags{};
+
+extern "C" SPEED_TRAINER_EXPORT int set_training_cancel(
+    int training_kind, int cancelled) noexcept
+{
+    if (training_kind < 0 || training_kind >= static_cast<int>(training_cancel_flags.size()) ||
+        (cancelled != 0 && cancelled != 1))
+        return 1;
+    training_cancel_flags[static_cast<size_t>(training_kind)].store(
+        cancelled != 0, std::memory_order_release);
+    return 0;
+}
+
+extern "C" SPEED_TRAINER_EXPORT int is_training_cancel_requested(int training_kind) noexcept
+{
+    if (training_kind < 0 || training_kind >= static_cast<int>(training_cancel_flags.size()))
+        return 0;
+    return training_cancel_flags[static_cast<size_t>(training_kind)].load(
+               std::memory_order_acquire)
+               ? 1
+               : 0;
+}
 
 static void emit_log(TrainingLogCallback callback, void *user_data, const std::string &message)
 {
@@ -173,6 +197,11 @@ extern "C" SPEED_TRAINER_EXPORT int run_training(
 
             for (int episode = 1; episode <= 300; ++episode)
             {
+                if (is_training_cancel_requested(0))
+                {
+                    emit_log(log_callback, user_data, "학습 중지 요청을 확인했습니다.");
+                    return 2;
+                }
                 const int target_range = static_cast<int>(profile.max_speed * 0.8f) - 39;
                 const float target_a = static_cast<float>(rand() % target_range + 40);
                 const float target_b = static_cast<float>(rand() % target_range + 40);
@@ -186,6 +215,11 @@ extern "C" SPEED_TRAINER_EXPORT int run_training(
 
                 for (int t = 0; t < 300; ++t)
                 {
+                    if (is_training_cancel_requested(0))
+                    {
+                        emit_log(log_callback, user_data, "학습 중지 요청을 확인했습니다.");
+                        return 2;
+                    }
                     optimizer.zero_grad();
 
                     const float target_speed = t < 150 ? first_target : second_target;

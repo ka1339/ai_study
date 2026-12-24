@@ -4,14 +4,18 @@ use crate::font::install_korean_font;
 use crate::inference::{ModelResponse, MAX_LIVE_SAMPLES};
 use crate::trainer::{
     load_driving_policy, load_saved_models, run_cpp_training, run_driving_training,
-    run_saved_models_step_from_speeds, start_driving_simulation, step_driving_simulation,
-    TrainingEvent,
+    run_saved_models_step_from_speeds, set_driving_simulation_goal, set_training_cancel,
+    start_driving_simulation, step_driving_simulation, TrainingEvent, TrainingOutcome,
+    DRIVING_TRAINING_KIND, SPEED_TRAINING_KIND,
 };
 use eframe::egui;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::mpsc;
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static SPEED_TRAINING_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn write_temp_csv(contents: &str) -> PathBuf {
     let timestamp = SystemTime::now()
@@ -54,6 +58,7 @@ fn rejects_rows_with_missing_columns() {
 
 #[test]
 fn invokes_cpp_training_through_ffi() {
+    let _training_guard = SPEED_TRAINING_TEST_LOCK.lock().unwrap();
     let output_dir =
         std::env::temp_dir().join(format!("training-results-ffi-{}", std::process::id()));
     let library_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -174,6 +179,29 @@ fn recognizes_complete_vehicle_stage_training_data() {
 }
 
 #[test]
+fn stops_speed_training_when_requested() {
+    let _training_guard = SPEED_TRAINING_TEST_LOCK.lock().unwrap();
+    let output_dir = std::env::temp_dir().join(format!(
+        "training-results-stop-speed-{}",
+        std::process::id()
+    ));
+    let library_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("build")
+        .join("Release")
+        .join(format!("speed_trainer.{}", std::env::consts::DLL_EXTENSION));
+    set_training_cancel(&library_path, SPEED_TRAINING_KIND, false).unwrap();
+    set_training_cancel(&library_path, SPEED_TRAINING_KIND, true).unwrap();
+    let (sender, _receiver) = mpsc::channel();
+
+    let outcome = run_cpp_training(&library_path, &output_dir, &sender).unwrap();
+    assert_eq!(outcome, TrainingOutcome::Cancelled);
+    set_training_cancel(&library_path, SPEED_TRAINING_KIND, false).unwrap();
+    fs::remove_dir_all(output_dir).unwrap();
+}
+
+#[test]
 fn trains_and_runs_seeded_driving_simulation() {
     let output_dir = std::env::temp_dir().join(format!(
         "training-results-driving-{}-{}",
@@ -202,17 +230,23 @@ fn trains_and_runs_seeded_driving_simulation() {
         1500.0,
         35.0,
         false,
+        false,
         &sender,
     )
     .unwrap();
-    assert!(output_dir.join("driving_policy.pt").is_file());
-    assert!(output_dir.join("driving_optimizer.pt").is_file());
+    assert!(output_dir.join("driving_policy_v2.pt").is_file());
+    assert!(output_dir.join("driving_optimizer_v2.pt").is_file());
     let metrics = fs::read_to_string(output_dir.join("driving_metrics.csv")).unwrap();
     assert_eq!(
         metrics.lines().next(),
         Some("episode,seed,obstacle_count,goal_x_m,goal_y_m,mass_kg,steering_degrees,success,steps,collisions,cumulative_force_n,cumulative_impulse_ns")
     );
     assert_eq!(metrics.lines().count(), 3);
+    for row in metrics.lines().skip(1) {
+        let fields: Vec<_> = row.split(',').collect();
+        assert_eq!(fields[5].parse::<f32>().unwrap(), 1500.0);
+        assert_eq!(fields[6].parse::<f32>().unwrap(), 35.0);
+    }
 
     run_driving_training(
         &library_path,
@@ -225,6 +259,7 @@ fn trains_and_runs_seeded_driving_simulation() {
         1500.0,
         35.0,
         true,
+        false,
         &sender,
     )
     .unwrap();
@@ -240,7 +275,7 @@ fn trains_and_runs_seeded_driving_simulation() {
         .try_iter()
         .any(|event| matches!(event, TrainingEvent::Progress(message) if message.contains("저장했습니다"))));
 
-    load_driving_policy(&library_path, &output_dir.join("driving_policy.pt")).unwrap();
+    load_driving_policy(&library_path, &output_dir.join("driving_policy_v2.pt")).unwrap();
     let first = start_driving_simulation(&library_path, 1234, 4, 30.0, 30.0, 1500.0, 35.0).unwrap();
     let second =
         start_driving_simulation(&library_path, 1234, 4, 30.0, 30.0, 1500.0, 35.0).unwrap();
@@ -261,6 +296,91 @@ fn trains_and_runs_seeded_driving_simulation() {
     assert!(next.yaw_rate_rad_s.is_finite());
     assert!(next.cumulative_force_n >= 0.0);
     assert!(next.cumulative_impulse_ns >= 0.0);
+    assert!((0.0..=1.0).contains(&next.throttle));
+    assert!((0.0..=1.0).contains(&next.reverse));
+    assert!((0.0..=1.0).contains(&next.brake));
+    assert!(next.throttle == 0.0 || next.reverse == 0.0);
+
+    let redirected = set_driving_simulation_goal(&library_path, repeated, 45.0, 40.0).unwrap();
+    assert_eq!(redirected.goal_x, 45.0);
+    assert_eq!(redirected.goal_y, 40.0);
+    assert_eq!(redirected.steps, repeated.steps);
+    let redirected_next = step_driving_simulation(&library_path, redirected).unwrap();
+    assert_eq!(redirected_next.goal_x, 45.0);
+    assert_eq!(redirected_next.goal_y, 40.0);
+    let mut stable_snapshot = redirected_next;
+    for _ in 0..50 {
+        if stable_snapshot.done != 0 {
+            break;
+        }
+        stable_snapshot = step_driving_simulation(&library_path, stable_snapshot).unwrap();
+        assert!(stable_snapshot.x.is_finite() && stable_snapshot.y.is_finite());
+        assert!(stable_snapshot.speed_mps.is_finite());
+        assert!(stable_snapshot.lateral_acceleration_mps2.is_finite());
+        assert!(stable_snapshot.yaw_rate_rad_s.is_finite());
+    }
+
+    run_driving_training(
+        &library_path,
+        &output_dir,
+        8,
+        4,
+        5678,
+        30.0,
+        30.0,
+        1500.0,
+        35.0,
+        true,
+        true,
+        &sender,
+    )
+    .unwrap();
+    let varied_metrics = fs::read_to_string(output_dir.join("driving_metrics.csv")).unwrap();
+    let varied_rows: Vec<_> = varied_metrics.lines().skip(5).collect();
+    assert_eq!(varied_rows.len(), 8);
+    assert!(varied_rows.iter().all(|row| {
+        let fields: Vec<_> = row.split(',').collect();
+        let obstacles = fields[2].parse::<usize>().unwrap();
+        let goal_x = fields[3].parse::<f32>().unwrap();
+        let goal_y = fields[4].parse::<f32>().unwrap();
+        obstacles <= 4 && (10.0..=95.0).contains(&goal_x) && (10.0..=95.0).contains(&goal_y)
+    }));
+    assert!(varied_rows.iter().all(|row| {
+        let fields: Vec<_> = row.split(',').collect();
+        fields[5].parse::<f32>().unwrap() == 1500.0 && fields[6].parse::<f32>().unwrap() == 35.0
+    }));
+    assert!(varied_rows
+        .iter()
+        .any(|row| row.split(',').nth(2).unwrap() != "4"));
+    assert!(varied_rows
+        .iter()
+        .any(|row| row.split(',').nth(3).unwrap() != "30"));
+
+    let cancelled_output = output_dir.join("cancelled");
+    set_training_cancel(&library_path, DRIVING_TRAINING_KIND, false).unwrap();
+    let worker_library_path = library_path.clone();
+    let worker_sender = sender.clone();
+    let worker_output = cancelled_output.clone();
+    let worker = std::thread::spawn(move || {
+        run_driving_training(
+            &worker_library_path,
+            &worker_output,
+            5000,
+            4,
+            9876,
+            30.0,
+            30.0,
+            1500.0,
+            35.0,
+            false,
+            true,
+            &worker_sender,
+        )
+    });
+    set_training_cancel(&library_path, DRIVING_TRAINING_KIND, true).unwrap();
+    assert_eq!(worker.join().unwrap().unwrap(), TrainingOutcome::Cancelled);
+    assert!(cancelled_output.join("driving_policy_v2.pt").is_file());
+    assert!(cancelled_output.join("driving_optimizer_v2.pt").is_file());
     fs::remove_dir_all(output_dir).unwrap();
 }
 

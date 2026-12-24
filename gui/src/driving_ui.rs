@@ -1,6 +1,7 @@
 use crate::trainer::{
-    load_driving_policy, run_driving_training, start_driving_simulation, step_driving_simulation,
-    DrivingSnapshot, TrainingEvent,
+    load_driving_policy, run_driving_training, set_driving_simulation_goal, set_training_cancel,
+    start_driving_simulation, step_driving_simulation, DrivingSnapshot, TrainingEvent,
+    TrainingOutcome, DRIVING_TRAINING_KIND,
 };
 use eframe::egui;
 use std::path::PathBuf;
@@ -25,6 +26,7 @@ pub(super) struct DrivingLearning {
     trajectory: Vec<egui::Pos2>,
     simulation_running: bool,
     training: bool,
+    stop_requested: bool,
     receiver: Option<Receiver<TrainingEvent>>,
     log: String,
     status: String,
@@ -47,6 +49,7 @@ impl DrivingLearning {
             trajectory: Vec::new(),
             simulation_running: false,
             training: false,
+            stop_requested: false,
             receiver: None,
             log: String::new(),
             status: "주행 정책이 없습니다. 설정 후 학습을 시작하세요.".to_owned(),
@@ -63,6 +66,9 @@ impl DrivingLearning {
                     app.status = format!("저장된 주행 정책을 불러오지 못했습니다: {error}");
                 }
             }
+        } else if app.legacy_model_path().is_file() {
+            app.status =
+                "이전 주행 모델은 후진 제어와 새 물리에 맞지 않아 새로 학습해야 합니다.".to_owned();
         }
         app
     }
@@ -79,6 +85,10 @@ impl DrivingLearning {
     }
 
     fn model_path(&self) -> PathBuf {
+        self.output_dir().join("driving_policy_v2.pt")
+    }
+
+    fn legacy_model_path(&self) -> PathBuf {
         self.output_dir().join("driving_policy.pt")
     }
 
@@ -86,7 +96,7 @@ impl DrivingLearning {
         self.output_dir().join("driving_metrics.csv")
     }
 
-    fn start_training(&mut self, resume: bool) {
+    fn start_training(&mut self, resume: bool, robust_scenarios: bool) {
         let library_path = self.library_path();
         if !library_path.is_file() {
             self.status = format!(
@@ -97,6 +107,10 @@ impl DrivingLearning {
         }
         if resume && (!self.model_path().is_file() || !self.metrics_path().is_file()) {
             self.status = "이어 학습할 모델과 학습 이력이 모두 필요합니다.".to_owned();
+            return;
+        }
+        if let Err(error) = set_training_cancel(&library_path, DRIVING_TRAINING_KIND, false) {
+            self.status = format!("학습 중지 상태 초기화 실패: {error}");
             return;
         }
 
@@ -121,6 +135,7 @@ impl DrivingLearning {
                 mass_kg,
                 steering_degrees,
                 resume,
+                robust_scenarios,
                 &sender,
             );
             let _ = sender.send(TrainingEvent::Finished(result));
@@ -128,10 +143,13 @@ impl DrivingLearning {
 
         self.receiver = Some(receiver);
         self.training = true;
+        self.stop_requested = false;
         self.simulation_running = false;
         self.snapshot = None;
         self.log.clear();
-        self.status = if resume {
+        self.status = if robust_scenarios {
+            "다양한 목적지·장애물 맵으로 도착률 향상 학습을 시작했습니다.".to_owned()
+        } else if resume {
             "저장된 정책을 이어 학습하고 새 에피소드 결과를 추가합니다.".to_owned()
         } else {
             "새 주행 정책 학습을 시작했습니다.".to_owned()
@@ -154,8 +172,9 @@ impl DrivingLearning {
                 TrainingEvent::Finished(result) => {
                     self.receiver = None;
                     self.training = false;
+                    self.stop_requested = false;
                     match result {
-                        Ok(()) => {
+                        Ok(TrainingOutcome::Completed) => {
                             match load_driving_policy(&self.library_path(), &self.model_path()) {
                                 Ok(()) => {
                                     self.model_loaded = true;
@@ -168,6 +187,21 @@ impl DrivingLearning {
                                     self.status = format!(
                                     "학습은 완료했지만 주행 정책을 불러오지 못했습니다: {error}"
                                 );
+                                }
+                            }
+                        }
+                        Ok(TrainingOutcome::Cancelled) => {
+                            match load_driving_policy(&self.library_path(), &self.model_path()) {
+                                Ok(()) => {
+                                    self.model_loaded = true;
+                                    self.status = "학습을 중지했습니다. 완료한 에피소드까지 저장했고 이어서 학습할 수 있습니다."
+                                        .to_owned();
+                                }
+                                Err(error) => {
+                                    self.model_loaded = false;
+                                    self.status = format!(
+                                        "학습은 중지했지만 저장된 정책을 불러오지 못했습니다: {error}"
+                                    );
                                 }
                             }
                         }
@@ -251,7 +285,7 @@ impl DrivingLearning {
         self.last_update = Instant::now();
     }
 
-    pub(super) fn update(&mut self, context: &egui::Context) {
+    pub(super) fn update(&mut self, context: &egui::Context, click_to_drive: bool) {
         self.poll_training();
         if self.simulation_running && self.last_update.elapsed() >= SIMULATION_INTERVAL {
             self.advance_simulation();
@@ -265,63 +299,128 @@ impl DrivingLearning {
             .resizable(true)
             .show(context, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.heading("차량 주행 학습");
-                    ui.label("100m × 100m 맵에서 장애물을 회피해 지정한 목적지에 도달하도록 PPO로 학습합니다.");
+                    if click_to_drive {
+                        ui.heading("학습된 정책으로 목적지 주행");
+                        ui.label("맵을 클릭하면 학습된 PPO 차량이 해당 위치를 향해 실시간으로 주행합니다.");
+                        ui.label(if self.model_loaded {
+                            "2번 탭에서 학습된 주행 정책을 사용합니다."
+                        } else {
+                            "2번 탭에서 먼저 주행 정책을 학습하거나 저장된 정책을 준비하세요."
+                        });
+                    } else {
+                        ui.heading("차량 주행 학습");
+                        ui.label("100m × 100m 맵에서 장애물을 회피해 지정한 목적지에 도달하도록 PPO로 학습합니다.");
+                    }
                     ui.separator();
                     let inputs_enabled = !self.training && !self.simulation_running;
-                    ui.add_enabled_ui(inputs_enabled, |ui| {
-                        ui.add(egui::Slider::new(&mut self.episodes, 1..=1000).text("학습 에피소드"));
-                        ui.add(
-                            egui::Slider::new(&mut self.obstacle_count, 0..=64)
-                                .text("랜덤 장애물 수"),
-                        );
-                        ui.horizontal(|ui| {
-                            ui.label("맵 시드");
-                            ui.add(egui::DragValue::new(&mut self.seed).speed(1.0));
+                    if !click_to_drive {
+                        ui.add_enabled_ui(inputs_enabled, |ui| {
+                            ui.add(egui::Slider::new(&mut self.episodes, 1..=5000).text("학습 에피소드"));
+                            ui.add(
+                                egui::Slider::new(&mut self.obstacle_count, 0..=64)
+                                    .text("랜덤 장애물 수"),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.label("맵 시드");
+                                ui.add(egui::DragValue::new(&mut self.seed).speed(1.0));
+                            });
+                            ui.add(
+                                egui::Slider::new(&mut self.goal_x, 10.0..=95.0)
+                                    .text("목적지 X (m)"),
+                            );
+                            ui.add(
+                                egui::Slider::new(&mut self.goal_y, 10.0..=95.0)
+                                    .text("목적지 Y (m)"),
+                            );
+                            ui.add(
+                                egui::Slider::new(&mut self.mass_kg, 500.0..=8000.0)
+                                    .text("차량 질량 (kg)"),
+                            );
+                            ui.add(
+                                egui::Slider::new(&mut self.steering_degrees, 10.0..=45.0)
+                                    .text("최대 조향각 (도)"),
+                            );
                         });
-                        ui.add(
-                            egui::Slider::new(&mut self.goal_x, 10.0..=95.0)
-                                .text("목적지 X (m)"),
-                        );
-                        ui.add(
-                            egui::Slider::new(&mut self.goal_y, 10.0..=95.0)
-                                .text("목적지 Y (m)"),
-                        );
-                        ui.add(
-                            egui::Slider::new(&mut self.mass_kg, 500.0..=8000.0)
-                                .text("차량 질량 (kg)"),
-                        );
-                        ui.add(
-                            egui::Slider::new(&mut self.steering_degrees, 10.0..=45.0)
-                                .text("최대 조향각 (도)"),
-                        );
-                    });
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(
-                                !self.training && !self.simulation_running,
-                                egui::Button::new("새 학습 시작"),
-                            )
-                            .clicked()
-                        {
-                            self.start_training(false);
+                        ui.label("차량 질량과 최대 조향각은 이 학습 전체에서 고정됩니다.");
+                    }
+                    ui.vertical(|ui| {
+                        if self.training {
+                            if ui
+                                .add_enabled(
+                                    !self.stop_requested,
+                                    egui::Button::new(if self.stop_requested {
+                                        "중지 요청 중..."
+                                    } else {
+                                        "학습 중지"
+                                    }),
+                                )
+                                .clicked()
+                            {
+                                match set_training_cancel(
+                                    &self.library_path(),
+                                    DRIVING_TRAINING_KIND,
+                                    true,
+                                ) {
+                                    Ok(()) => {
+                                        self.stop_requested = true;
+                                        self.status =
+                                            "학습 중지를 요청했습니다. 현재 에피소드를 안전하게 정리합니다."
+                                                .to_owned();
+                                    }
+                                    Err(error) => {
+                                        self.status =
+                                            format!("학습 중지 요청 실패: {error}");
+                                    }
+                                }
+                            }
+                        }
+                        if !click_to_drive {
+                            if ui
+                                .add_enabled(
+                                    !self.training && !self.simulation_running,
+                                    egui::Button::new("새 학습 시작"),
+                                )
+                                .clicked()
+                            {
+                                self.start_training(false, false);
+                            }
+                            if ui
+                                .add_enabled(
+                                    self.model_loaded
+                                        && self.metrics_path().is_file()
+                                        && !self.training
+                                        && !self.simulation_running,
+                                    egui::Button::new("기존 결과에 추가 학습"),
+                                )
+                                .clicked()
+                            {
+                                self.start_training(true, false);
+                            }
+                            if ui
+                                .add_enabled(
+                                    !self.training && !self.simulation_running,
+                                    egui::Button::new("다양한 맵 도착률 향상 학습"),
+                                )
+                                .clicked()
+                            {
+                                let resume = self.model_loaded && self.metrics_path().is_file();
+                                self.start_training(resume, true);
+                            }
                         }
                         if ui
                             .add_enabled(
                                 self.model_loaded
-                                    && self.metrics_path().is_file()
                                     && !self.training
-                                    && !self.simulation_running,
-                                egui::Button::new("기존 결과에 추가 학습"),
-                            )
-                            .clicked()
-                        {
-                            self.start_training(true);
-                        }
-                        if ui
-                            .add_enabled(
-                                self.model_loaded && !self.training && !self.simulation_running,
-                                egui::Button::new("주행 시뮬레이션 시작"),
+                                    && (click_to_drive || !self.simulation_running),
+                                egui::Button::new(if click_to_drive {
+                                    if self.snapshot.is_some() {
+                                        "시뮬레이션 다시 시작"
+                                    } else {
+                                        "시뮬레이션 시작"
+                                    }
+                                } else {
+                                    "주행 시뮬레이션 시작"
+                                }),
                             )
                             .clicked()
                         {
@@ -335,6 +434,10 @@ impl DrivingLearning {
                     if let Some(snapshot) = self.snapshot {
                         ui.separator();
                         ui.label(format!(
+                            "고정 사양: 질량 {:.0}kg · 최대 조향각 {:.1}°",
+                            self.mass_kg, self.steering_degrees
+                        ));
+                        ui.label(format!(
                             "위치 ({:.1}, {:.1})m · 속도 {:.1} km/h",
                             snapshot.x,
                             snapshot.y,
@@ -347,8 +450,9 @@ impl DrivingLearning {
                             snapshot.yaw_rate_rad_s
                         ));
                         ui.label(format!(
-                            "스로틀 {:.0}% · 브레이크 {:.0}% · 조향 {:.2}",
+                            "전진 {:.0}% · 후진 {:.0}% · 브레이크 {:.0}% · 조향 {:.2}",
                             snapshot.throttle * 100.0,
+                            snapshot.reverse * 100.0,
                             snapshot.brake * 100.0,
                             snapshot.steering
                         ));
@@ -369,21 +473,63 @@ impl DrivingLearning {
             });
 
         egui::CentralPanel::default().show(context, |ui| {
-            ui.heading("주행 맵");
-            ui.label("차량 입력: 질량·조향 한계 | 센서: 가속도·자이로·장애물 거리");
-            if let Some(snapshot) = self.snapshot {
-                draw_map(ui, &snapshot, &self.trajectory);
+            ui.heading(if click_to_drive {
+                "목표 클릭 주행 맵"
             } else {
-                ui.label("학습을 완료한 뒤 주행 시뮬레이션을 시작하세요.");
+                "주행 맵"
+            });
+            ui.label(if click_to_drive {
+                "맵 안의 원하는 지점을 클릭해 목적지를 변경하세요."
+            } else {
+                "차량 입력: 질량·조향 한계 | 센서: 가속도·자이로·장애물 거리"
+            });
+            if let Some(snapshot) = self.snapshot {
+                if let Some((goal_x, goal_y)) =
+                    draw_map(ui, &snapshot, &self.trajectory, click_to_drive)
+                {
+                    match set_driving_simulation_goal(
+                        &self.library_path(),
+                        snapshot,
+                        goal_x,
+                        goal_y,
+                    ) {
+                        Ok(updated) => {
+                            self.simulation_running = updated.done == 0;
+                            self.snapshot = Some(updated);
+                            self.last_update = Instant::now();
+                            self.status = format!(
+                                "목적지를 ({goal_x:.1}, {goal_y:.1})m로 변경했습니다. 차량이 이동합니다."
+                            );
+                        }
+                        Err(error) => {
+                            self.status = format!("목적지 변경 실패: {error}");
+                        }
+                    }
+                }
+            } else {
+                ui.label(if click_to_drive {
+                    "2번 탭에서 학습된 정책을 불러온 뒤 시뮬레이션을 시작하세요."
+                } else {
+                    "학습을 완료한 뒤 주행 시뮬레이션을 시작하세요."
+                });
             }
         });
     }
 }
 
-fn draw_map(ui: &mut egui::Ui, snapshot: &DrivingSnapshot, trajectory: &[egui::Pos2]) {
+fn draw_map(
+    ui: &mut egui::Ui,
+    snapshot: &DrivingSnapshot,
+    trajectory: &[egui::Pos2],
+    clickable: bool,
+) -> Option<(f32, f32)> {
     let (response, painter) = ui.allocate_painter(
         egui::vec2(MAP_DISPLAY_SIZE, MAP_DISPLAY_SIZE),
-        egui::Sense::hover(),
+        if clickable {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
     );
     let map = response.rect.shrink(12.0);
     let point = |x: f32, y: f32| {
@@ -449,4 +595,12 @@ fn draw_map(ui: &mut egui::Ui, snapshot: &DrivingSnapshot, trajectory: &[egui::P
         egui::Color32::from_rgb(220, 55, 45),
         egui::Stroke::new(1.0_f32, egui::Color32::BLACK),
     ));
+    if clickable && response.clicked() {
+        if let Some(pointer) = response.interact_pointer_pos() {
+            let x = ((pointer.x - map.left()) / map.width() * MAP_SIZE).clamp(0.0, MAP_SIZE);
+            let y = ((map.bottom() - pointer.y) / map.height() * MAP_SIZE).clamp(0.0, MAP_SIZE);
+            return Some((x, y));
+        }
+    }
+    None
 }
