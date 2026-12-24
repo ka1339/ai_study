@@ -60,7 +60,16 @@ impl DrivingLearning {
             match load_driving_policy(&app.library_path(), &app.model_path()) {
                 Ok(()) => {
                     app.model_loaded = true;
-                    app.status = "저장된 주행 정책을 불러왔습니다.".to_owned();
+                    app.status = if app
+                        .output_dir()
+                        .join("driving_best_policy_stage_v3.pt")
+                        .is_file()
+                    {
+                        "후진 기동까지 미세 조정된 주행 정책을 불러왔습니다.".to_owned()
+                    } else {
+                        "완료된 v2 주행 정책을 불러왔습니다. 후진 미세 조정을 시작할 수 있습니다."
+                            .to_owned()
+                    };
                 }
                 Err(error) => {
                     app.status = format!("저장된 주행 정책을 불러오지 못했습니다: {error}");
@@ -71,7 +80,7 @@ impl DrivingLearning {
             || app.previous_stage_model_path().is_file()
         {
             app.status =
-                "이전 주행 모델은 개선된 학습 방식과 호환되지 않습니다. 새 단계별 학습을 시작하세요."
+                "이전 주행 모델은 현재 정책과 호환되지 않습니다. v2 학습 정책으로 미세 조정하세요."
                     .to_owned();
         }
         app
@@ -89,11 +98,21 @@ impl DrivingLearning {
     }
 
     fn model_path(&self) -> PathBuf {
-        self.output_dir().join("driving_best_policy_stage_v2.pt")
+        let reverse_tuned = self.output_dir().join("driving_best_policy_stage_v3.pt");
+        if reverse_tuned.is_file() {
+            reverse_tuned
+        } else {
+            let best_v2 = self.output_dir().join("driving_best_policy_stage_v2.pt");
+            if best_v2.is_file() {
+                best_v2
+            } else {
+                self.output_dir().join("driving_policy_stage_v2.pt")
+            }
+        }
     }
 
     fn training_model_path(&self) -> PathBuf {
-        self.output_dir().join("driving_policy_stage_v2.pt")
+        self.output_dir().join("driving_policy_stage_v3.pt")
     }
 
     fn legacy_model_path(&self) -> PathBuf {
@@ -101,19 +120,23 @@ impl DrivingLearning {
     }
 
     fn previous_model_path(&self) -> PathBuf {
-        self.output_dir().join("driving_policy_v2.pt")
+        self.output_dir().join("driving_best_policy_stage_v2.pt")
     }
 
     fn previous_stage_model_path(&self) -> PathBuf {
-        self.output_dir().join("driving_policy_stage_v1.pt")
+        self.output_dir().join("driving_policy_stage_v2.pt")
+    }
+
+    fn has_v2_model(&self) -> bool {
+        self.previous_model_path().is_file() || self.previous_stage_model_path().is_file()
     }
 
     fn metrics_path(&self) -> PathBuf {
-        self.output_dir().join("driving_curriculum_metrics_v2.csv")
+        self.output_dir().join("driving_curriculum_metrics_v3.csv")
     }
 
     fn curriculum_path(&self) -> PathBuf {
-        self.output_dir().join("driving_curriculum_state_v2.csv")
+        self.output_dir().join("driving_curriculum_state_v3.csv")
     }
 
     fn start_training(&mut self, resume: bool) {
@@ -134,6 +157,7 @@ impl DrivingLearning {
                 "이어 학습할 최신 정책, 학습 이력, 단계 상태 파일이 모두 필요합니다.".to_owned();
             return;
         }
+        let initialized_from_v2 = self.has_v2_model();
         if let Err(error) = set_training_cancel(&library_path, DRIVING_TRAINING_KIND, false) {
             self.status = format!("학습 중지 상태 초기화 실패: {error}");
             return;
@@ -172,9 +196,11 @@ impl DrivingLearning {
         self.snapshot = None;
         self.log.clear();
         self.status = if resume {
-            "저장된 단계별 정책으로 현재 단계를 이어 학습합니다.".to_owned()
+            "저장된 전진·후진 학습을 이어갑니다.".to_owned()
+        } else if initialized_from_v2 {
+            "기존 v2 모델을 기반으로 전진·후진 미세 조정을 시작했습니다.".to_owned()
         } else {
-            "새 단계별 주행 정책 학습을 시작했습니다.".to_owned()
+            "기존 모델이 없어 무작위 초기화로 전진·후진 기본 학습을 시작했습니다.".to_owned()
         };
     }
 
@@ -284,6 +310,12 @@ impl DrivingLearning {
             Ok(next) => {
                 self.trajectory.push(egui::pos2(next.x, next.y));
                 self.snapshot = Some(next);
+                if next.collisions > snapshot.collisions && next.done == 0 {
+                    self.status = format!(
+                        "충돌 {}회 감지 · 안전 복구 후 경로를 다시 계산하며 주행을 계속합니다.",
+                        next.collisions
+                    );
+                }
                 if next.done != 0 {
                     self.simulation_running = false;
                     self.status = if next.success != 0 {
@@ -331,7 +363,12 @@ impl DrivingLearning {
                         });
                     } else {
                         ui.heading("차량 주행 학습");
-                        ui.label("A* 경로 전문가 시범과 PPO 학습을 결합하고, 성공률에 따라 난이도를 조절합니다.");
+                        ui.label("전진·후진 전문가 시범과 PPO 학습을 결합하고, 성공률에 따라 난이도를 조절합니다.");
+                        ui.label(if self.has_v2_model() {
+                            "시작 시 기존 v2 모델의 가중치를 이어받습니다."
+                        } else {
+                            "기존 v2 모델이 없어 처음부터 전진·후진 기본 학습을 진행합니다."
+                        });
                         ui.label("기본 목적지 숙달 후 주변 맵, 전체 맵 순서로 진행합니다.");
                         ui.label("승급 기준: 기본 90%, 주변 맵 85%+기본 85%, 전체 맵 90%+어려운 맵 80%+기본 85%; 각 기준 2회 연속 통과.");
                     }
@@ -399,10 +436,15 @@ impl DrivingLearning {
                             }
                         }
                         if !click_to_drive {
+                            let start_label = if self.has_v2_model() {
+                                "기존 v2 기반 전진·후진 미세 조정 시작"
+                            } else {
+                                "처음부터 전진·후진 기본 학습 시작"
+                            };
                             if ui
                                 .add_enabled(
                                     !self.training && !self.simulation_running,
-                                    egui::Button::new("새 단계별 학습 시작"),
+                                    egui::Button::new(start_label),
                                 )
                                 .clicked()
                             {
@@ -415,7 +457,7 @@ impl DrivingLearning {
                                         && self.curriculum_path().is_file()
                                         && !self.training
                                         && !self.simulation_running,
-                                    egui::Button::new("단계별 학습 이어가기"),
+                                    egui::Button::new("전진·후진 학습 이어가기"),
                                 )
                                 .clicked()
                             {
@@ -478,14 +520,30 @@ impl DrivingLearning {
                             snapshot.cumulative_impulse_ns
                         ));
                     }
-                    if !self.log.is_empty() {
-                        ui.separator();
-                        ui.collapsing("학습 로그", |ui| {
-                            ui.code(&self.log);
-                        });
-                    }
                 });
             });
+
+        if !click_to_drive && (self.training || !self.log.is_empty()) {
+            egui::SidePanel::right("driving_training_log")
+                .default_width(360.0)
+                .min_width(260.0)
+                .resizable(true)
+                .show(context, |ui| {
+                    ui.heading("학습 로그");
+                    ui.separator();
+                    if self.log.is_empty() {
+                        ui.label("학습을 시작하면 진행 상황이 여기에 표시됩니다.");
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .stick_to_bottom(true)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.code(&self.log);
+                                ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
+                            });
+                    }
+                });
+        }
 
         egui::CentralPanel::default().show(context, |ui| {
             ui.heading(if click_to_drive {
@@ -538,8 +596,10 @@ fn draw_map(
     trajectory: &[egui::Pos2],
     clickable: bool,
 ) -> Option<(f32, f32)> {
+    let available_size = ui.available_size();
+    let display_size = MAP_DISPLAY_SIZE.min(available_size.x).min(available_size.y);
     let (response, painter) = ui.allocate_painter(
-        egui::vec2(MAP_DISPLAY_SIZE, MAP_DISPLAY_SIZE),
+        egui::vec2(display_size, display_size),
         if clickable {
             egui::Sense::click()
         } else {

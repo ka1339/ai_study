@@ -87,16 +87,33 @@ while speed training keeps its completed checkpoints.
 The policy can command forward drive or reverse drive, in addition to braking
 and steering. Reverse is selected by a negative drive command; the vehicle
 slows through zero before its signed longitudinal velocity changes direction.
-The staged curriculum uses separate versioned files; previous policy files are
-left untouched and are not loaded into the improved curriculum.
+The GUI labels its start button according to model availability. When a v2
+policy exists, starting training initializes a separate v3 policy from the
+best/latest v2 weights and starts a fresh optimizer, preserving all v2 files.
+Without v2 weights, it clearly starts the forward-and-reverse curriculum from
+random initialization; it does not train a separate v2 model first. Each
+training episode includes a reverse-start expert demonstration:
+the vehicle begins facing away from the route, backs up while steering to
+reorient, then brakes to a stop before continuing forward. Reverse demonstrations
+are included in behavior-cloning updates. Promotion now also requires at least
+80% success on 50 fixed reverse-start map evaluations; checkpoint selection
+tracks ordinary and reverse-start maps separately to guard against forgetting.
+Use **전진·후진 학습 이어가기** to resume v3.
+An action-level safety shield predicts the vehicle's swept path and stopping
+distance, limits speed, and brakes before the predicted path reaches an
+obstacle or map edge. The click-to-drive simulation detects a stalled vehicle,
+tries a short maneuver toward the clearer direction, and replans; recoverable
+impacts use the same routine while keeping the simulation active. Training
+episodes still terminate on collision and retain their collision penalty.
 
 Driving state is stored under `generated/driving/` as
-`driving_policy_stage_v2.pt` (latest training policy),
-`driving_best_policy_stage_v2.pt` (policy used for simulation),
-`driving_optimizer_stage_v2.pt`, `driving_curriculum_state_v2.csv`, and
-`driving_curriculum_metrics_v2.csv`. The metrics CSV includes the stage and
-scenario for each episode, plus whether the A* expert completed that map. The
-live map displays the route, obstacles,
+`driving_policy_stage_v3.pt` (latest training policy),
+`driving_best_policy_stage_v3.pt` (policy used for simulation),
+`driving_optimizer_stage_v3.pt`, `driving_curriculum_state_v3.csv`, and
+`driving_curriculum_metrics_v3.csv`. The metrics CSV includes standard and
+reverse-demo success and the number of reverse steps. The previous v2 files
+remain available as the warm-start model and are not overwritten. The live map
+displays the route, obstacles,
 destination, speed, acceleration,
 gyroscope rate, and control outputs. Collision reporting separates the sum of
 per-impact average forces over a physics substep in newtons (N) from

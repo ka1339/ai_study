@@ -232,14 +232,14 @@ fn trains_and_runs_seeded_driving_simulation() {
         &sender,
     )
     .unwrap();
-    assert!(output_dir.join("driving_policy_stage_v2.pt").is_file());
-    assert!(output_dir.join("driving_best_policy_stage_v2.pt").is_file());
-    assert!(output_dir.join("driving_optimizer_stage_v2.pt").is_file());
-    assert!(output_dir.join("driving_curriculum_state_v2.csv").is_file());
-    let metrics = fs::read_to_string(output_dir.join("driving_curriculum_metrics_v2.csv")).unwrap();
+    assert!(output_dir.join("driving_policy_stage_v3.pt").is_file());
+    assert!(output_dir.join("driving_best_policy_stage_v3.pt").is_file());
+    assert!(output_dir.join("driving_optimizer_stage_v3.pt").is_file());
+    assert!(output_dir.join("driving_curriculum_state_v3.csv").is_file());
+    let metrics = fs::read_to_string(output_dir.join("driving_curriculum_metrics_v3.csv")).unwrap();
     assert_eq!(
         metrics.lines().next(),
-        Some("episode,seed,obstacle_count,goal_x_m,goal_y_m,mass_kg,steering_degrees,success,steps,collisions,cumulative_force_n,cumulative_impulse_ns,stage,expert_success")
+        Some("episode,seed,obstacle_count,goal_x_m,goal_y_m,mass_kg,steering_degrees,success,steps,collisions,cumulative_force_n,cumulative_impulse_ns,stage,expert_success,reverse_demo_success,reverse_steps")
     );
     assert_eq!(metrics.lines().count(), 5);
     let first_episode_obstacles = metrics
@@ -304,7 +304,7 @@ fn trains_and_runs_seeded_driving_simulation() {
         Err(error) if error.contains("같은 목적지")
     ));
     let accumulated_metrics =
-        fs::read_to_string(output_dir.join("driving_curriculum_metrics_v2.csv")).unwrap();
+        fs::read_to_string(output_dir.join("driving_curriculum_metrics_v3.csv")).unwrap();
     assert_eq!(accumulated_metrics.lines().count(), 7);
     for (expected_episode, row) in accumulated_metrics.lines().skip(1).enumerate() {
         assert_eq!(
@@ -328,10 +328,13 @@ fn trains_and_runs_seeded_driving_simulation() {
     assert!(progress_messages
         .iter()
         .any(|message| message.contains("고정 평가")));
+    assert!(progress_messages
+        .iter()
+        .any(|message| message.contains("후진 ") && message.contains("80% 기준")));
 
     load_driving_policy(
         &library_path,
-        &output_dir.join("driving_best_policy_stage_v2.pt"),
+        &output_dir.join("driving_best_policy_stage_v3.pt"),
     )
     .unwrap();
     let first = start_driving_simulation(&library_path, 1234, 4, 30.0, 30.0, 1500.0, 35.0).unwrap();
@@ -378,6 +381,20 @@ fn trains_and_runs_seeded_driving_simulation() {
         assert!(stable_snapshot.yaw_rate_rad_s.is_finite());
     }
 
+    let reverse_test =
+        start_driving_simulation(&library_path, 1234, 0, 30.0, 30.0, 1500.0, 35.0).unwrap();
+    let reverse_goal = set_driving_simulation_goal(&library_path, reverse_test, 4.0, 8.0).unwrap();
+    let mut reverse_step = step_driving_simulation(&library_path, reverse_goal).unwrap();
+    assert!(reverse_step.reverse > 0.0);
+    for _ in 0..20 {
+        assert_eq!(reverse_step.collisions, 0);
+        if reverse_step.done != 0 {
+            break;
+        }
+        reverse_step = step_driving_simulation(&library_path, reverse_step).unwrap();
+    }
+    assert_eq!(reverse_step.collisions, 0);
+
     run_driving_training(
         &library_path,
         &output_dir,
@@ -393,7 +410,7 @@ fn trains_and_runs_seeded_driving_simulation() {
     )
     .unwrap();
     let curriculum_metrics =
-        fs::read_to_string(output_dir.join("driving_curriculum_metrics_v2.csv")).unwrap();
+        fs::read_to_string(output_dir.join("driving_curriculum_metrics_v3.csv")).unwrap();
     let stage_rows: Vec<_> = curriculum_metrics.lines().skip(7).collect();
     assert_eq!(stage_rows.len(), 8);
     assert!(stage_rows.iter().all(|row| {
@@ -407,9 +424,9 @@ fn trains_and_runs_seeded_driving_simulation() {
         fields[5].parse::<f32>().unwrap() == 1500.0 && fields[6].parse::<f32>().unwrap() == 35.0
     }));
     let curriculum_state =
-        fs::read_to_string(output_dir.join("driving_curriculum_state_v2.csv")).unwrap();
+        fs::read_to_string(output_dir.join("driving_curriculum_state_v3.csv")).unwrap();
     let state_fields: Vec<_> = curriculum_state.trim().split(',').collect();
-    assert_eq!(state_fields[0], "2");
+    assert_eq!(state_fields[0], "3");
     let saved_stage = state_fields[1].parse::<usize>().unwrap();
     assert!(saved_stage <= 3);
     assert_eq!(state_fields.len(), 12);
@@ -466,17 +483,53 @@ fn trains_and_runs_seeded_driving_simulation() {
     set_training_cancel(&library_path, DRIVING_TRAINING_KIND, true).unwrap();
     assert_eq!(worker.join().unwrap().unwrap(), TrainingOutcome::Cancelled);
     assert!(cancelled_output
-        .join("driving_policy_stage_v2.pt")
+        .join("driving_policy_stage_v3.pt")
         .is_file());
     assert!(cancelled_output
-        .join("driving_best_policy_stage_v2.pt")
+        .join("driving_best_policy_stage_v3.pt")
         .is_file());
     assert!(cancelled_output
-        .join("driving_optimizer_stage_v2.pt")
+        .join("driving_optimizer_stage_v3.pt")
         .is_file());
     assert!(cancelled_output
-        .join("driving_curriculum_state_v2.csv")
+        .join("driving_curriculum_state_v3.csv")
         .is_file());
+
+    set_training_cancel(&library_path, DRIVING_TRAINING_KIND, false).unwrap();
+    let v2_model = output_dir.join("driving_best_policy_stage_v2.pt");
+    fs::copy(
+        output_dir.join("driving_best_policy_stage_v3.pt"),
+        &v2_model,
+    )
+    .unwrap();
+    set_training_cancel(&library_path, DRIVING_TRAINING_KIND, true).unwrap();
+    let warm_start_result = run_driving_training(
+        &library_path,
+        &output_dir,
+        1,
+        4,
+        6789,
+        30.0,
+        30.0,
+        1500.0,
+        35.0,
+        false,
+        &sender,
+    );
+    set_training_cancel(&library_path, DRIVING_TRAINING_KIND, false).unwrap();
+    assert_eq!(warm_start_result.unwrap(), TrainingOutcome::Cancelled);
+    assert!(v2_model.is_file());
+    let warm_start_messages: Vec<_> = receiver
+        .try_iter()
+        .filter_map(|event| match event {
+            TrainingEvent::Progress(message) => Some(message),
+            TrainingEvent::Finished(_) => None,
+        })
+        .collect();
+    assert!(warm_start_messages
+        .iter()
+        .any(|message| message.contains("완료된 v2 정책을 불러와")));
+
     fs::remove_dir_all(output_dir).unwrap();
 }
 
@@ -508,7 +561,7 @@ fn adapts_fixed_task_difficulty_after_a_success_window() {
     )
     .unwrap();
 
-    let metrics = fs::read_to_string(output_dir.join("driving_curriculum_metrics_v2.csv")).unwrap();
+    let metrics = fs::read_to_string(output_dir.join("driving_curriculum_metrics_v3.csv")).unwrap();
     let rows: Vec<_> = metrics.lines().skip(1).collect();
     assert_eq!(rows.len(), 55);
     let easy_successes = rows
@@ -524,6 +577,16 @@ fn adapts_fixed_task_difficulty_after_a_success_window() {
         .filter(|row| row.split(',').nth(13) == Some("1"))
         .count();
     assert!(expert_successes >= 50);
+    let reverse_steps = rows
+        .iter()
+        .map(|row| row.split(',').nth(15).unwrap().parse::<u32>().unwrap())
+        .sum::<u32>();
+    assert!(reverse_steps > 0);
+    let reverse_demo_successes = rows
+        .iter()
+        .filter(|row| row.split(',').nth(14) == Some("1"))
+        .count();
+    assert!(reverse_demo_successes > 0);
     let first: Vec<_> = rows[0].split(',').collect();
     assert_eq!(first[2], "0");
     assert!(
@@ -542,9 +605,9 @@ fn adapts_fixed_task_difficulty_after_a_success_window() {
         assert_eq!(fields[4].parse::<f32>().unwrap(), 90.0);
     }
 
-    let state = fs::read_to_string(output_dir.join("driving_curriculum_state_v2.csv")).unwrap();
+    let state = fs::read_to_string(output_dir.join("driving_curriculum_state_v3.csv")).unwrap();
     let state_fields: Vec<_> = state.trim().split(',').collect();
-    assert_eq!(state_fields[0], "2");
+    assert_eq!(state_fields[0], "3");
     assert_eq!(state_fields[1], "0");
     assert_eq!(state_fields[5], "0");
     assert!((state_fields[4].parse::<f32>().unwrap() - 0.15).abs() < 0.001);
@@ -558,9 +621,11 @@ fn adapts_fixed_task_difficulty_after_a_success_window() {
     assert!(progress_messages
         .iter()
         .any(|message| message.contains("적응형 난이도")));
-    assert!(progress_messages
-        .iter()
-        .any(|message| message.contains("기본 목적지 숙달 평가: 200/200")));
+    assert!(progress_messages.iter().any(|message| {
+        message.contains("기본 목적지 숙달 평가:")
+            && message.contains("| 후진 ")
+            && message.contains("80% 기준")
+    }));
     fs::remove_dir_all(output_dir).unwrap();
 }
 

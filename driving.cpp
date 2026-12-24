@@ -81,7 +81,8 @@ constexpr size_t max_obstacles = 64;
 constexpr int max_episode_steps = 500;
 constexpr char metrics_header[] =
     "episode,seed,obstacle_count,goal_x_m,goal_y_m,mass_kg,steering_degrees,"
-    "success,steps,collisions,cumulative_force_n,cumulative_impulse_ns,stage,expert_success";
+    "success,steps,collisions,cumulative_force_n,cumulative_impulse_ns,stage,expert_success,"
+    "reverse_demo_success,reverse_steps";
 constexpr int fixed_task_stage = 0;
 constexpr int nearby_maps_stage = 1;
 constexpr int diverse_maps_stage = 2;
@@ -92,6 +93,8 @@ constexpr uint64_t curriculum_window_size = 50;
 constexpr size_t ppo_rollout_episodes = 8;
 constexpr size_t stage_validation_scenarios = 200;
 constexpr size_t checkpoint_validation_scenarios = 32;
+constexpr size_t reverse_validation_scenarios = 50;
+constexpr size_t checkpoint_reverse_scenarios = 32;
 
 struct Obstacle
 {
@@ -139,6 +142,9 @@ struct Waypoint
     float y;
 };
 
+struct World;
+Action apply_collision_safety_shield(const World &world, Action action);
+
 struct World
 {
     Vehicle vehicle;
@@ -156,12 +162,22 @@ struct World
     float steering = 0.0f;
     std::vector<Waypoint> navigation_path;
     size_t navigation_cursor = 0;
+    bool interactive_simulation = false;
+    bool collision_recovery_active = false;
+    float collision_recovery_drive = -1.0f;
+    uint32_t collision_recovery_steps = 0;
+    uint32_t no_progress_steps = 0;
+    bool expert_reverse_active = false;
+    float expert_reverse_turn_sign = 1.0f;
+    uint32_t expert_reverse_maneuver_steps = 0;
+    uint32_t expert_reverse_steps = 0;
     bool done = false;
     bool success = false;
 
     World(uint32_t seed, int obstacle_count, float goal_x_value, float goal_y_value,
-          float mass_kg, float steering_degrees)
-        : vehicle{mass_kg, steering_degrees}, goal_x(goal_x_value), goal_y(goal_y_value)
+          float mass_kg, float steering_degrees, bool interactive = false)
+        : vehicle{mass_kg, steering_degrees}, goal_x(goal_x_value), goal_y(goal_y_value),
+          interactive_simulation(interactive)
     {
         std::mt19937 random(seed);
         std::uniform_real_distribution<float> position(4.0f, map_size - 4.0f);
@@ -222,10 +238,14 @@ struct World
         const float dy = std::sin(angle);
         float nearest = max_sensor_distance;
 
-        const float wall_x = dx > 0.0f ? (map_size - vehicle.x) / dx
-                                      : (dx < 0.0f ? -vehicle.x / dx : max_sensor_distance);
-        const float wall_y = dy > 0.0f ? (map_size - vehicle.y) / dy
-                                      : (dy < 0.0f ? -vehicle.y / dy : max_sensor_distance);
+        const float wall_x =
+            dx > 0.0f ? (map_size - vehicle_radius - vehicle.x) / dx
+                      : (dx < 0.0f ? (vehicle.x - vehicle_radius) / -dx
+                                   : max_sensor_distance);
+        const float wall_y =
+            dy > 0.0f ? (map_size - vehicle_radius - vehicle.y) / dy
+                      : (dy < 0.0f ? (vehicle.y - vehicle_radius) / -dy
+                                   : max_sensor_distance);
         nearest = std::min(nearest, std::max(0.0f, std::min(wall_x, wall_y)));
 
         for (const auto &obstacle : obstacles)
@@ -277,11 +297,15 @@ struct World
         if (done)
             return {0.0f, true, success, 0.0f};
 
-        const float drive = std::clamp(drive_value, -1.0f, 1.0f);
+        const auto safe_action = apply_collision_safety_shield(
+            *this, {drive_value, brake_value, steering_value, {}, 0.0f, 0.0f});
+        const float drive = std::clamp(safe_action.drive, -1.0f, 1.0f);
+        const float start_x = vehicle.x;
+        const float start_y = vehicle.y;
         throttle = std::max(drive, 0.0f);
         reverse = std::max(-drive, 0.0f);
-        brake = std::clamp(brake_value, 0.0f, 1.0f);
-        steering = std::clamp(steering_value, -1.0f, 1.0f);
+        brake = std::clamp(safe_action.brake, 0.0f, 1.0f);
+        steering = std::clamp(safe_action.steering, -1.0f, 1.0f);
         const float previous_distance = distance_to_goal();
         bool collided = false;
         float impact_speed = 0.0f;
@@ -458,11 +482,37 @@ struct World
                     -speed_before_substep / physics_time_step;
                 vehicle.lateral_acceleration = 0.0f;
                 vehicle.yaw_rate = 0.0f;
-                done = true;
+                if (interactive_simulation)
+                {
+                    const float forward_clearance = ray_distance(0.0f);
+                    const float reverse_clearance = ray_distance(3.1415927f);
+                    if (std::max(forward_clearance, reverse_clearance) > 3.0f)
+                    {
+                        collision_recovery_active = true;
+                        collision_recovery_drive =
+                            reverse_clearance >= forward_clearance ? -1.0f : 1.0f;
+                        collision_recovery_steps = 0;
+                    }
+                    else
+                    {
+                        done = true;
+                    }
+                }
+                else
+                {
+                    done = true;
+                }
                 break;
             }
         }
         ++steps;
+        const float displacement = std::hypot(vehicle.x - start_x, vehicle.y - start_y);
+        if (collided)
+            no_progress_steps = 0;
+        else if (displacement < 0.05f && std::abs(vehicle.speed) < 0.3f)
+            ++no_progress_steps;
+        else
+            no_progress_steps = 0;
         if (!collided)
             vehicle.longitudinal_acceleration =
                 (vehicle.speed - initial_speed) / time_step;
@@ -471,7 +521,7 @@ struct World
                        0.005f * std::abs(steering);
         const float clearance = nearest_obstacle_distance();
         if (clearance < 4.0f)
-            reward -= (4.0f - clearance) * 0.08f;
+            reward -= 0.25f * std::pow(4.0f - clearance, 2.0f);
 
         if (collided)
         {
@@ -502,11 +552,12 @@ std::vector<Waypoint> plan_navigation_path(const World &world)
     constexpr int grid_size = 100;
     constexpr int cell_count = grid_size * grid_size;
     constexpr float obstacle_margin = 2.0f;
+    constexpr float wall_margin = 1.0f;
     const auto is_blocked = [&](float x, float y)
     {
-        if (x < vehicle_radius + 0.2f || y < vehicle_radius + 0.2f ||
-            x > map_size - vehicle_radius - 0.2f ||
-            y > map_size - vehicle_radius - 0.2f)
+        if (x < vehicle_radius + wall_margin || y < vehicle_radius + wall_margin ||
+            x > map_size - vehicle_radius - wall_margin ||
+            y > map_size - vehicle_radius - wall_margin)
             return true;
         for (const auto &obstacle : world.obstacles)
         {
@@ -642,6 +693,51 @@ float inverse_tanh_action(float action)
 
 Action navigation_expert_action(World &world)
 {
+    if (world.collision_recovery_active)
+    {
+        const float recovery_clearance =
+            world.ray_distance(world.collision_recovery_drive < 0.0f ? 3.1415927f : 0.0f);
+        if (world.collision_recovery_steps < 18 && recovery_clearance > 1.5f)
+        {
+            ++world.collision_recovery_steps;
+            const float drive = world.collision_recovery_drive * 0.5f;
+            return apply_collision_safety_shield(world, {
+                drive,
+                0.0f,
+                0.0f,
+                {inverse_tanh_action(drive), inverse_tanh_action(-1.0f),
+                 inverse_tanh_action(0.0f)},
+                0.0f,
+                0.0f});
+        }
+        world.collision_recovery_active = false;
+        world.navigation_path = plan_navigation_path(world);
+        world.navigation_cursor = 0;
+    }
+
+    if (world.no_progress_steps >= 20 && std::abs(world.vehicle.speed) < 0.8f)
+    {
+        const float forward_clearance = world.ray_distance(0.0f);
+        const float reverse_clearance = world.ray_distance(3.1415927f);
+        if (std::max(forward_clearance, reverse_clearance) > 3.0f)
+        {
+            world.collision_recovery_active = true;
+            world.collision_recovery_drive =
+                reverse_clearance >= forward_clearance ? -1.0f : 1.0f;
+            world.collision_recovery_steps = 1;
+            world.no_progress_steps = 0;
+            const float drive = world.collision_recovery_drive * 0.5f;
+            return apply_collision_safety_shield(world, {
+                drive,
+                0.0f,
+                0.0f,
+                {inverse_tanh_action(drive), inverse_tanh_action(-1.0f),
+                 inverse_tanh_action(0.0f)},
+                0.0f,
+                0.0f});
+        }
+    }
+
     constexpr float lookahead_distance = 6.0f;
     const auto &path = world.navigation_path;
     Waypoint target{world.goal_x, world.goal_y};
@@ -684,33 +780,81 @@ Action navigation_expert_action(World &world)
     const float left = -delta_x * std::sin(world.vehicle.heading) +
                        delta_y * std::cos(world.vehicle.heading);
     const float bearing_error = std::atan2(left, forward);
+    const float reverse_clearance = world.ray_distance(3.1415927f);
+    if (!world.expert_reverse_active && std::abs(bearing_error) > 2.0f &&
+        std::abs(world.vehicle.speed) < 0.8f && reverse_clearance > 3.0f)
+    {
+        world.expert_reverse_active = true;
+        world.expert_reverse_maneuver_steps = 0;
+        if (std::abs(std::abs(bearing_error) - 3.1415927f) < 0.25f)
+        {
+            const float left_clearance = world.ray_distance(1.5707963f);
+            const float right_clearance = world.ray_distance(-1.5707963f);
+            world.expert_reverse_turn_sign =
+                left_clearance >= right_clearance ? 1.0f : -1.0f;
+        }
+        else
+        {
+            world.expert_reverse_turn_sign = bearing_error > 0.0f ? 1.0f : -1.0f;
+        }
+    }
+    if (world.expert_reverse_active &&
+        (std::abs(bearing_error) < 1.35f || world.expert_reverse_maneuver_steps >= 50 ||
+         reverse_clearance < 2.0f))
+        world.expert_reverse_active = false;
+
     const float curvature =
         2.0f * std::sin(bearing_error) / std::max(2.0f, lookahead_distance);
     const float desired_steering_angle = std::atan(wheelbase * curvature);
     const float max_steering =
         world.vehicle.max_steering_degrees * 0.0174532925f;
-    const float steering =
-        std::clamp(desired_steering_angle / max_steering, -1.0f, 1.0f);
+    const float steering = world.expert_reverse_active
+                               ? -world.expert_reverse_turn_sign * 0.65f
+                               : std::clamp(
+                                     desired_steering_angle / max_steering, -1.0f, 1.0f);
     const float distance = world.distance_to_goal();
     float target_speed =
         std::min(7.0f, std::sqrt(3.0f * std::max(distance - 1.5f, 0.0f)));
     target_speed = std::min(
         target_speed, std::sqrt(3.0f / std::max(std::abs(curvature), 0.01f)));
-    const float speed = std::max(0.0f, world.vehicle.speed);
-    const float drive = speed < target_speed
-                            ? std::clamp(0.12f + (target_speed - speed) * 0.28f, 0.0f, 0.85f)
-                            : 0.0f;
-    const float brake = speed > target_speed + 0.5f
-                            ? std::clamp((speed - target_speed) * 0.25f, 0.0f, 0.8f)
-                            : 0.0f;
-    return {
+    float drive = 0.0f;
+    float brake = 0.0f;
+    const float speed = world.vehicle.speed;
+    if (world.expert_reverse_active)
+    {
+        ++world.expert_reverse_maneuver_steps;
+        ++world.expert_reverse_steps;
+        target_speed = std::min(target_speed, 2.0f);
+        if (speed > 0.25f)
+            brake = std::clamp(speed * 0.35f, 0.0f, 0.8f);
+        else if (speed > -target_speed)
+            drive = -std::clamp(0.12f + (target_speed + speed) * 0.28f, 0.0f, 0.65f);
+        else
+            brake = std::clamp((-speed - target_speed) * 0.25f, 0.0f, 0.8f);
+    }
+    else if (speed < -0.25f)
+    {
+        brake = std::clamp(-speed * 0.35f, 0.0f, 0.8f);
+    }
+    else
+    {
+        const float forward_speed = std::max(0.0f, speed);
+        drive = forward_speed < target_speed
+                    ? std::clamp(
+                          0.12f + (target_speed - forward_speed) * 0.28f, 0.0f, 0.85f)
+                    : 0.0f;
+        brake = forward_speed > target_speed + 0.5f
+                    ? std::clamp((forward_speed - target_speed) * 0.25f, 0.0f, 0.8f)
+                    : 0.0f;
+    }
+    return apply_collision_safety_shield(world, {
         drive,
         brake,
         steering,
         {inverse_tanh_action(drive), inverse_tanh_action(2.0f * brake - 1.0f),
          inverse_tanh_action(steering)},
         0.0f,
-        0.0f};
+        0.0f});
 }
 
 Action blend_with_navigation_expert(const Action &policy_action, const Action &expert_action)
@@ -724,6 +868,68 @@ Action blend_with_navigation_expert(const Action &policy_action, const Action &e
         policy_action.raw,
         policy_action.log_probability,
         policy_action.value};
+}
+
+Action apply_collision_safety_shield(const World &world, Action action)
+{
+        const float speed = std::abs(world.vehicle.speed);
+        const bool reversing =
+            world.vehicle.speed < -0.15f ||
+            (std::abs(world.vehicle.speed) <= 0.15f && action.drive < 0.0f);
+        if ((world.vehicle.speed > 0.25f && action.drive < -0.05f) ||
+            (world.vehicle.speed < -0.25f && action.drive > 0.05f))
+        {
+            action.drive = 0.0f;
+            action.brake = 1.0f;
+        }
+
+        const float stopping_distance =
+            speed * 0.25f + speed * speed / (2.0f * 6.0f) + 0.75f;
+        const float prediction_distance = std::clamp(
+            stopping_distance + 1.0f, 3.0f, max_sensor_distance);
+        const float signed_step = reversing ? -0.25f : 0.25f;
+        const float steering_angle =
+            action.steering * world.vehicle.max_steering_degrees * 0.0174532925f;
+        const float curvature = std::tan(steering_angle) / wheelbase;
+        float x = world.vehicle.x;
+        float y = world.vehicle.y;
+        float heading = world.vehicle.heading;
+        float clearance = max_sensor_distance;
+        const int samples = static_cast<int>(std::ceil(prediction_distance / 0.25f));
+        for (int sample = 0; sample < samples; ++sample)
+        {
+            const float heading_change = signed_step * curvature;
+            const float mid_heading = heading + heading_change * 0.5f;
+            x += signed_step * std::cos(mid_heading);
+            y += signed_step * std::sin(mid_heading);
+            heading += heading_change;
+            clearance = std::min(
+                clearance,
+                std::min(
+                    std::min(x - vehicle_radius, map_size - vehicle_radius - x),
+                    std::min(y - vehicle_radius, map_size - vehicle_radius - y)));
+            for (const auto &obstacle : world.obstacles)
+            {
+                clearance = std::min(
+                    clearance,
+                    std::hypot(x - obstacle.x, y - obstacle.y) -
+                        obstacle.radius - vehicle_radius);
+            }
+        }
+
+        const float safe_distance = std::max(0.0f, clearance - 0.75f);
+        const float safe_speed = std::sqrt(2.0f * 6.0f * safe_distance);
+        if (safe_distance <= 0.05f || speed > safe_speed + 0.15f)
+        {
+            action.drive = 0.0f;
+            action.brake = 1.0f;
+        }
+
+        action.raw = {
+            inverse_tanh_action(action.drive),
+            inverse_tanh_action(2.0f * action.brake - 1.0f),
+            inverse_tanh_action(action.steering)};
+        return action;
 }
 
 struct DrivingPolicyImpl : torch::nn::Module
@@ -810,7 +1016,7 @@ TrainingHistory read_training_history(const std::filesystem::path &path)
         std::string field;
         while (std::getline(row, field, ','))
             fields.push_back(field);
-        if (fields.size() != 14)
+        if (fields.size() != 16)
             throw std::runtime_error("기존 주행 결과 CSV에 잘못된 행이 있습니다.");
 
         size_t parsed = 0;
@@ -828,6 +1034,13 @@ TrainingHistory read_training_history(const std::filesystem::path &path)
         const int expert_success = std::stoi(fields[13], &parsed);
         if (parsed != fields[13].size() || (expert_success != 0 && expert_success != 1))
             throw std::runtime_error("전문가 시범의 도착 여부가 올바르지 않습니다.");
+        const int reverse_demo_success = std::stoi(fields[14], &parsed);
+        if (parsed != fields[14].size() ||
+            (reverse_demo_success != 0 && reverse_demo_success != 1))
+            throw std::runtime_error("후진 전문가 시범의 도착 여부가 올바르지 않습니다.");
+        const auto reverse_steps = std::stoull(fields[15], &parsed);
+        if (parsed != fields[15].size() || reverse_steps > max_episode_steps)
+            throw std::runtime_error("후진 전문가 시범의 단계 수가 올바르지 않습니다.");
         previous_stage = stage;
         history.last_stage = stage;
         ++history.episodes;
@@ -854,7 +1067,7 @@ CurriculumProgress read_curriculum_progress(
     std::string field;
     while (std::getline(row, field, ','))
         fields.push_back(field);
-    if (fields.size() != 12 || fields[0] != "2")
+    if (fields.size() != 12 || fields[0] != "3")
         throw std::runtime_error("단계별 학습 상태 파일 형식이 올바르지 않습니다.");
 
     CurriculumProgress progress;
@@ -902,7 +1115,7 @@ void write_curriculum_progress(
     std::ofstream file(path, std::ios::trunc);
     if (!file)
         throw std::runtime_error("단계별 학습 상태 파일을 열 수 없습니다: " + path.string());
-    file << "2," << progress.stage << ',' << progress.stage_episodes << ','
+    file << "3," << progress.stage << ',' << progress.stage_episodes << ','
          << progress.passing_evaluations << ',' << std::setprecision(9)
          << progress.curriculum_difficulty << ',' << progress.curriculum_window_episodes
          << ',' << progress.curriculum_window_successes << ',' << progress.goal_x << ','
@@ -1012,11 +1225,15 @@ struct EvaluationScenario
     float goal_x;
     float goal_y;
     bool hard;
+    float start_heading = 0.0f;
+    bool reverse_required = false;
 };
 
 struct PolicyEvaluation
 {
     uint32_t successes = 0;
+    uint32_t reverse_scenarios = 0;
+    uint32_t reverse_successes = 0;
     uint32_t collisions = 0;
     uint32_t hard_scenarios = 0;
     uint32_t hard_successes = 0;
@@ -1040,6 +1257,7 @@ PolicyEvaluation evaluate_policy(
         World world(
             scenario.seed, scenario.obstacle_count, scenario.goal_x, scenario.goal_y,
             mass_kg, steering_degrees);
+        world.vehicle.heading = scenario.start_heading;
         world.navigation_path = plan_navigation_path(world);
         for (int step = 0; step < max_episode_steps && !world.done; ++step)
         {
@@ -1053,7 +1271,15 @@ PolicyEvaluation evaluate_policy(
                 infer_action(policy, world.observation()), expert_action);
             world.step(action.drive, action.brake, action.steering);
         }
-        evaluation.successes += world.success ? 1U : 0U;
+        if (scenario.reverse_required)
+        {
+            ++evaluation.reverse_scenarios;
+            evaluation.reverse_successes += world.success ? 1U : 0U;
+        }
+        else
+        {
+            evaluation.successes += world.success ? 1U : 0U;
+        }
         evaluation.collisions += world.collisions;
         if (scenario.hard)
         {
@@ -1071,6 +1297,8 @@ bool evaluation_is_better(const PolicyEvaluation &candidate, const PolicyEvaluat
 {
     if (candidate.successes != best.successes)
         return candidate.successes > best.successes;
+    if (candidate.reverse_successes != best.reverse_successes)
+        return candidate.reverse_successes > best.reverse_successes;
     if (std::abs(candidate.average_goal_distance - best.average_goal_distance) > 0.01)
         return candidate.average_goal_distance < best.average_goal_distance;
     return candidate.collisions < best.collisions;
@@ -1153,7 +1381,23 @@ std::vector<EvaluationScenario> make_evaluation_scenarios(
             }
         }
         scenarios.push_back(
-            {random(), scenario_obstacles, scenario_goal_x, scenario_goal_y, hard});
+            {random(), scenario_obstacles, scenario_goal_x, scenario_goal_y, hard, 0.0f, false});
+    }
+    return scenarios;
+}
+
+std::vector<EvaluationScenario> make_reverse_scenarios(
+    size_t count, uint32_t seed, float goal_x, float goal_y, int obstacle_count)
+{
+    std::mt19937 random(seed);
+    std::vector<EvaluationScenario> scenarios;
+    scenarios.reserve(count);
+    const float goal_bearing = std::atan2(goal_y - 8.0f, goal_x - 8.0f);
+    const float reverse_heading = std::remainder(goal_bearing + 3.1415927f, 6.2831853f);
+    for (size_t index = 0; index < count; ++index)
+    {
+        scenarios.push_back(
+            {random(), obstacle_count, goal_x, goal_y, false, reverse_heading, true});
     }
     return scenarios;
 }
@@ -1345,11 +1589,15 @@ DRIVING_EXPORT int run_driving_training(
         validate_config(episodes, obstacle_count, goal_x, goal_y, mass_kg, steering_degrees);
         const auto output_path = std::filesystem::u8path(output_directory);
         std::filesystem::create_directories(output_path);
-        const auto metrics_path = output_path / "driving_curriculum_metrics_v2.csv";
-        const auto model_path = output_path / "driving_policy_stage_v2.pt";
-        const auto best_model_path = output_path / "driving_best_policy_stage_v2.pt";
-        const auto optimizer_path = output_path / "driving_optimizer_stage_v2.pt";
-        const auto curriculum_path = output_path / "driving_curriculum_state_v2.csv";
+        const auto metrics_path = output_path / "driving_curriculum_metrics_v3.csv";
+        const auto model_path = output_path / "driving_policy_stage_v3.pt";
+        const auto best_model_path = output_path / "driving_best_policy_stage_v3.pt";
+        const auto optimizer_path = output_path / "driving_optimizer_stage_v3.pt";
+        const auto curriculum_path = output_path / "driving_curriculum_state_v3.csv";
+        const auto warm_start_model_path =
+            output_path / "driving_best_policy_stage_v2.pt";
+        const auto warm_start_latest_model_path =
+            output_path / "driving_policy_stage_v2.pt";
         TrainingHistory history;
         CurriculumProgress progress;
         progress.goal_x = goal_x;
@@ -1392,11 +1640,26 @@ DRIVING_EXPORT int run_driving_training(
             metrics << metrics_header << '\n';
 
         DrivingPolicy policy;
+        bool initialized_from_v2 = false;
         if (resume != 0)
         {
             torch::serialize::InputArchive archive;
             archive.load_from(model_path.string());
             policy->load(archive);
+        }
+        else if (std::filesystem::is_regular_file(warm_start_model_path) ||
+                 std::filesystem::is_regular_file(warm_start_latest_model_path))
+        {
+            torch::serialize::InputArchive archive;
+            const auto &warm_start_path =
+                std::filesystem::is_regular_file(warm_start_model_path)
+                    ? warm_start_model_path
+                    : warm_start_latest_model_path;
+            archive.load_from(warm_start_path.string());
+            policy->load(archive);
+            initialized_from_v2 = true;
+            emit_log(callback, user_data,
+                     "완료된 v2 정책을 불러와 후진 기동 시범으로 미세 조정합니다. 최적화 상태는 새로 시작합니다.");
         }
         constexpr double learning_rate = 0.0001;
         torch::optim::Adam optimizer(
@@ -1436,17 +1699,26 @@ DRIVING_EXPORT int run_driving_training(
         std::mt19937 random(training_seed + static_cast<uint32_t>(starting_episode_count));
         uint64_t total_episodes = starting_episode_count + static_cast<uint64_t>(episodes);
         std::ostringstream start_message;
-        start_message << (resume != 0 ? "단계별 학습 이어가기: " : "새 단계별 학습 시작: ")
-                      << training_stage_name(progress.stage) << " | " << episodes
+        if (resume != 0)
+            start_message << "전진·후진 학습 이어가기: ";
+        else if (initialized_from_v2)
+            start_message << "v2 모델 기반 전진·후진 미세 조정 시작: ";
+        else
+            start_message << "무작위 초기화 전진·후진 기본 학습 시작: ";
+        start_message << training_stage_name(progress.stage) << " | " << episodes
                       << " 에피소드, 목적지 (" << goal_x << ", " << goal_y
                       << ")m, 최대 장애물 " << obstacle_count << "개, 시드 "
                       << training_seed;
         emit_log(callback, user_data, start_message.str());
 
         std::uniform_real_distribution<float> goal_position(10.0f, 95.0f);
-        const auto checkpoint_scenarios = make_evaluation_scenarios(
+        auto checkpoint_scenarios = make_evaluation_scenarios(
             fixed_task_stage, checkpoint_validation_scenarios, 0xDEADBEEFu,
             goal_x, goal_y, obstacle_count);
+        const auto checkpoint_reverse = make_reverse_scenarios(
+            checkpoint_reverse_scenarios, 0xBAADF00Du, goal_x, goal_y, obstacle_count);
+        checkpoint_scenarios.insert(
+            checkpoint_scenarios.end(), checkpoint_reverse.begin(), checkpoint_reverse.end());
         if (!std::filesystem::is_regular_file(best_model_path))
         {
             torch::serialize::OutputArchive archive;
@@ -1486,11 +1758,17 @@ DRIVING_EXPORT int run_driving_training(
             archive.save_to(best_model_path.string());
         }
         std::ostringstream initial_evaluation;
-        initial_evaluation << "현재 정책 고정 평가 도착 " << current_evaluation.successes << "/"
-                           << checkpoint_scenarios.size() << " | 평균 목적지 거리 "
+        initial_evaluation << "현재 정책 고정 평가 기본 "
+                           << current_evaluation.successes << "/"
+                           << checkpoint_validation_scenarios << " | 후진 "
+                           << current_evaluation.reverse_successes << "/"
+                           << checkpoint_reverse_scenarios << " | 평균 목적지 거리 "
                            << std::fixed << std::setprecision(1)
                            << current_evaluation.average_goal_distance << "m | 보관 최고 "
-                           << best_evaluation.successes << "/" << checkpoint_scenarios.size();
+                           << best_evaluation.successes << "/"
+                           << checkpoint_validation_scenarios << " · 후진 "
+                           << best_evaluation.reverse_successes << "/"
+                           << checkpoint_reverse_scenarios;
         emit_log(callback, user_data, initial_evaluation.str());
 
         save_training_state();
@@ -1624,6 +1902,8 @@ DRIVING_EXPORT int run_driving_training(
             std::vector<ExpertExample> expert_trajectory;
             expert_trajectory.reserve(max_episode_steps);
             bool expert_success = false;
+            bool reverse_demo_success = false;
+            uint32_t reverse_demo_steps = 0;
             if (!world.navigation_path.empty())
             {
                 World expert_world(
@@ -1641,6 +1921,32 @@ DRIVING_EXPORT int run_driving_training(
                         break;
                 }
                 expert_success = expert_world.success;
+
+                World reverse_world(
+                    episode_seed, episode_obstacle_count, episode_goal_x, episode_goal_y,
+                    episode_mass, episode_steering);
+                const float goal_bearing =
+                    std::atan2(episode_goal_y - reverse_world.vehicle.y,
+                               episode_goal_x - reverse_world.vehicle.x);
+                reverse_world.vehicle.heading =
+                    std::remainder(goal_bearing + 3.1415927f, 6.2831853f);
+                reverse_world.navigation_path = plan_navigation_path(reverse_world);
+                if (!reverse_world.navigation_path.empty())
+                {
+                    for (int step = 0; step < max_episode_steps && !reverse_world.done; ++step)
+                    {
+                        const auto state = reverse_world.observation();
+                        const auto reverse_action = navigation_expert_action(reverse_world);
+                        const auto result = reverse_world.step(
+                            reverse_action.drive, reverse_action.brake,
+                            reverse_action.steering);
+                        expert_trajectory.push_back({state, reverse_action.raw});
+                        if (result.done)
+                            break;
+                    }
+                    reverse_demo_success = reverse_world.success;
+                    reverse_demo_steps = reverse_world.expert_reverse_steps;
+                }
             }
             std::vector<Transition> trajectory;
             trajectory.reserve(max_episode_steps);
@@ -1693,6 +1999,7 @@ DRIVING_EXPORT int run_driving_training(
                     << (world.success ? 1 : 0) << ',' << world.steps << ',' << world.collisions
                     << ',' << world.cumulative_force_n << ',' << world.cumulative_impulse_ns
                     << ',' << episode_stage << ',' << (expert_success ? 1 : 0)
+                    << ',' << (reverse_demo_success ? 1 : 0) << ',' << reverse_demo_steps
                     << '\n';
             if (!metrics)
                 throw std::runtime_error("주행 학습 결과 CSV 쓰기에 실패했습니다.");
@@ -1762,13 +2069,17 @@ DRIVING_EXPORT int run_driving_training(
                 }
 
                 std::ostringstream evaluation_message;
-                evaluation_message << "체크포인트 평가 " << episode_number << " | 도착 "
+                evaluation_message << "체크포인트 평가 " << episode_number << " | 기본 "
                                    << current_evaluation.successes << "/"
-                                   << checkpoint_scenarios.size() << " | 평균 목적지 거리 "
+                                   << checkpoint_validation_scenarios << " | 후진 "
+                                   << current_evaluation.reverse_successes << "/"
+                                   << checkpoint_reverse_scenarios << " | 평균 목적지 거리 "
                                    << std::fixed << std::setprecision(1)
                                    << current_evaluation.average_goal_distance
-                                   << "m | 최고 " << best_evaluation.successes << "/"
-                                   << checkpoint_scenarios.size();
+                                   << "m | 최고 기본 " << best_evaluation.successes << "/"
+                                   << checkpoint_validation_scenarios << " · 후진 "
+                                   << best_evaluation.reverse_successes << "/"
+                                   << checkpoint_reverse_scenarios;
                 if (new_best)
                     evaluation_message << " | 최고 정책 별도 갱신";
                 else
@@ -1790,6 +2101,19 @@ DRIVING_EXPORT int run_driving_training(
                     save_training_state();
                     emit_log(callback, user_data,
                              "단계 평가 중 중지 요청을 받아 최신 학습 정책과 최고 정책을 보존했습니다.");
+                    return 2;
+                }
+                const auto reverse_scenarios = make_reverse_scenarios(
+                    reverse_validation_scenarios,
+                    0xA11CE55u + static_cast<uint32_t>(progress.stage),
+                    goal_x, goal_y, obstacle_count);
+                const auto reverse_evaluation = evaluate_policy(
+                    policy, reverse_scenarios, mass_kg, steering_degrees);
+                if (reverse_evaluation.cancelled)
+                {
+                    save_training_state();
+                    emit_log(callback, user_data,
+                             "후진 기동 평가 중 중지 요청을 받아 최신 학습 정책과 최고 정책을 보존했습니다.");
                     return 2;
                 }
                 PolicyEvaluation baseline_evaluation = stage_evaluation;
@@ -1815,17 +2139,22 @@ DRIVING_EXPORT int run_driving_training(
                            static_cast<uint64_t>(successes) * 100 >= count * percent;
                 };
                 bool gate_passed = false;
+                const bool reverse_gate_passed = meets_threshold(
+                    reverse_evaluation.reverse_successes,
+                    reverse_evaluation.reverse_scenarios, 80);
                 if (progress.stage == fixed_task_stage)
                 {
                     gate_passed = meets_threshold(
-                        stage_evaluation.successes, stage_scenarios.size(), 90);
+                                      stage_evaluation.successes, stage_scenarios.size(), 90) &&
+                                  reverse_gate_passed;
                 }
                 else if (progress.stage == nearby_maps_stage)
                 {
                     gate_passed =
                         meets_threshold(stage_evaluation.successes, stage_scenarios.size(), 85) &&
                         meets_threshold(
-                            baseline_evaluation.successes, stage_validation_scenarios, 85);
+                            baseline_evaluation.successes, stage_validation_scenarios, 85) &&
+                        reverse_gate_passed;
                 }
                 else
                 {
@@ -1836,7 +2165,8 @@ DRIVING_EXPORT int run_driving_training(
                         stage_evaluation.hard_scenarios > 0 &&
                         meets_threshold(
                             stage_evaluation.hard_successes,
-                            stage_evaluation.hard_scenarios, 80);
+                            stage_evaluation.hard_scenarios, 80) &&
+                        reverse_gate_passed;
                 }
                 progress.passing_evaluations =
                     gate_passed ? progress.passing_evaluations + 1 : 0;
@@ -1848,7 +2178,10 @@ DRIVING_EXPORT int run_driving_training(
                              << (progress.stage == fixed_task_stage
                                      ? stage_scenarios.size()
                                      : stage_validation_scenarios)
-                             << " | 연속 통과 " << progress.passing_evaluations << "/2";
+                             << " | 후진 " << reverse_evaluation.reverse_successes << "/"
+                             << reverse_evaluation.reverse_scenarios
+                             << " (80% 기준) | 연속 통과 "
+                             << progress.passing_evaluations << "/2";
                 if (progress.stage == diverse_maps_stage)
                     gate_message << " | 어려운 맵 " << stage_evaluation.hard_successes << "/"
                                  << stage_evaluation.hard_scenarios;
@@ -1975,8 +2308,8 @@ DRIVING_EXPORT int start_driving_simulation(
             if (!loaded_policy)
                 throw std::runtime_error("먼저 주행 정책 모델을 학습하고 불러와야 합니다.");
         }
-        auto world =
-            std::make_unique<World>(seed, obstacle_count, goal_x, goal_y, mass_kg, steering_degrees);
+        auto world = std::make_unique<World>(
+            seed, obstacle_count, goal_x, goal_y, mass_kg, steering_degrees, true);
         world->navigation_path = plan_navigation_path(*world);
         std::lock_guard<std::mutex> lock(world_mutex);
         active_world = std::move(world);
@@ -2048,6 +2381,9 @@ DRIVING_EXPORT int set_driving_simulation_goal(
         active_world->goal_y = goal_y;
         active_world->navigation_path = plan_navigation_path(*active_world);
         active_world->navigation_cursor = 0;
+        active_world->no_progress_steps = 0;
+        active_world->expert_reverse_active = false;
+        active_world->expert_reverse_maneuver_steps = 0;
         if (active_world->done)
         {
             active_world->done = false;
