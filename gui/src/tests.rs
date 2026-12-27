@@ -4,9 +4,10 @@ use crate::font::install_korean_font;
 use crate::inference::{ModelResponse, MAX_LIVE_SAMPLES};
 use crate::trainer::{
     load_driving_policy, load_saved_models, run_cpp_training, run_driving_training,
-    run_saved_models_step_from_speeds, set_driving_simulation_goal, set_training_cancel,
-    start_driving_simulation, step_driving_simulation, TrainingEvent, TrainingOutcome,
-    DRIVING_TRAINING_KIND, SPEED_TRAINING_KIND,
+    run_driving_training_with_physics, run_saved_models_step_from_speeds,
+    set_driving_simulation_goal, set_training_cancel, start_driving_simulation,
+    start_driving_simulation_with_physics, step_driving_simulation, TrainingEvent,
+    TrainingOutcome, VehiclePhysics, DRIVING_TRAINING_KIND, SPEED_TRAINING_KIND,
 };
 use eframe::egui;
 use std::fs;
@@ -627,6 +628,79 @@ fn adapts_fixed_task_difficulty_after_a_success_window() {
             && message.contains("80% 기준")
     }));
     fs::remove_dir_all(output_dir).unwrap();
+}
+
+#[test]
+fn trains_separate_models_per_vehicle_physics_profile() {
+    let _training_guard = SPEED_TRAINING_TEST_LOCK.lock().unwrap();
+    let default_physics = VehiclePhysics::default();
+    let mut heavy_physics = VehiclePhysics::default();
+    heavy_physics.mass_kg = 4200.0;
+    heavy_physics.vehicle_radius_m = 2.0;
+    heavy_physics.tire_friction_coefficient = 0.7;
+    heavy_physics.max_drive_force_n = 11000.0;
+    heavy_physics.max_brake_force_n = 22000.0;
+    heavy_physics.max_forward_speed_mps = 22.0;
+    assert_ne!(default_physics.profile_key(), heavy_physics.profile_key());
+
+    let root = std::env::temp_dir().join(format!(
+        "training-results-physics-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let model_dir = root.join(heavy_physics.profile_key());
+    let library_path = trainer_library_path();
+    let (sender, _receiver) = mpsc::channel();
+
+    run_driving_training_with_physics(
+        &library_path,
+        &model_dir,
+        2,
+        2,
+        77,
+        30.0,
+        30.0,
+        &heavy_physics,
+        false,
+        &sender,
+    )
+    .unwrap();
+    let physics_path = model_dir.join("vehicle_physics.cfg");
+    assert!(physics_path.is_file());
+    let loaded = VehiclePhysics::load_from_file(&physics_path).unwrap();
+    assert_eq!(loaded, heavy_physics);
+
+    let mismatched_resume = run_driving_training_with_physics(
+        &library_path,
+        &model_dir,
+        1,
+        2,
+        77,
+        30.0,
+        30.0,
+        &default_physics,
+        true,
+        &sender,
+    );
+    assert!(matches!(
+        mismatched_resume,
+        Err(error) if error.contains("동일한 차량 물성")
+    ));
+
+    load_driving_policy(
+        &library_path,
+        &model_dir.join("driving_best_policy_stage_v3.pt"),
+    )
+    .unwrap();
+    let snapshot =
+        start_driving_simulation_with_physics(&library_path, 77, 2, 30.0, 30.0, &heavy_physics)
+            .unwrap();
+    let next = step_driving_simulation(&library_path, snapshot).unwrap();
+    assert!(next.x.is_finite() && next.y.is_finite());
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

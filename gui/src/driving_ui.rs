@@ -1,10 +1,11 @@
 use crate::trainer::{
-    load_driving_policy, run_driving_training, set_driving_simulation_goal, set_training_cancel,
-    start_driving_simulation, step_driving_simulation, DrivingSnapshot, TrainingEvent,
-    TrainingOutcome, DRIVING_TRAINING_KIND,
+    load_driving_policy, run_driving_training_with_physics, set_driving_simulation_goal,
+    set_training_cancel, start_driving_simulation_with_physics, step_driving_simulation,
+    DrivingSnapshot, TrainingEvent, TrainingOutcome, VehiclePhysics, DRIVING_TRAINING_KIND,
 };
 use eframe::egui;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -12,6 +13,23 @@ use std::time::{Duration, Instant};
 const MAP_SIZE: f32 = 100.0;
 const MAP_DISPLAY_SIZE: f32 = 600.0;
 const SIMULATION_INTERVAL: Duration = Duration::from_millis(100);
+const DEFAULT_BEST_MODEL_FILE: &str = "driving_best_policy_stage_v3.pt";
+const DEFAULT_LATEST_MODEL_FILE: &str = "driving_policy_stage_v3.pt";
+const PHYSICS_CONFIG_FILE: &str = "vehicle_physics.cfg";
+
+#[derive(Clone)]
+struct SavedModelEntry {
+    label: String,
+    dir: PathBuf,
+    filename: String,
+    has_physics: bool,
+}
+
+impl SavedModelEntry {
+    fn full_path(&self) -> PathBuf {
+        self.dir.join(&self.filename)
+    }
+}
 
 pub(super) struct DrivingLearning {
     project_dir: PathBuf,
@@ -20,8 +38,11 @@ pub(super) struct DrivingLearning {
     seed: u32,
     goal_x: f32,
     goal_y: f32,
-    mass_kg: f32,
-    steering_degrees: f32,
+    physics: VehiclePhysics,
+    model_filename: String,
+    custom_model_path: Option<PathBuf>,
+    saved_models: Vec<SavedModelEntry>,
+    loaded_model_path: Option<PathBuf>,
     snapshot: Option<DrivingSnapshot>,
     trajectory: Vec<egui::Pos2>,
     simulation_running: bool,
@@ -43,8 +64,11 @@ impl DrivingLearning {
             seed: 1,
             goal_x: 90.0,
             goal_y: 90.0,
-            mass_kg: 1500.0,
-            steering_degrees: 35.0,
+            physics: VehiclePhysics::default(),
+            model_filename: DEFAULT_BEST_MODEL_FILE.to_owned(),
+            custom_model_path: None,
+            saved_models: Vec::new(),
+            loaded_model_path: None,
             snapshot: None,
             trajectory: Vec::new(),
             simulation_running: false,
@@ -52,35 +76,23 @@ impl DrivingLearning {
             stop_requested: false,
             receiver: None,
             log: String::new(),
-            status: "주행 정책이 없습니다. 설정 후 학습을 시작하세요.".to_owned(),
+            status: "주행 정책이 없습니다. 물성을 설정하고 학습을 시작하세요.".to_owned(),
             model_loaded: false,
             last_update: Instant::now(),
         };
-        if app.model_path().is_file() {
-            match load_driving_policy(&app.library_path(), &app.model_path()) {
-                Ok(()) => {
-                    app.model_loaded = true;
-                    app.status = if app
-                        .output_dir()
-                        .join("driving_best_policy_stage_v3.pt")
-                        .is_file()
-                    {
-                        "후진 기동까지 미세 조정된 주행 정책을 불러왔습니다.".to_owned()
-                    } else {
-                        "완료된 v2 주행 정책을 불러왔습니다. 후진 미세 조정을 시작할 수 있습니다."
-                            .to_owned()
-                    };
-                }
-                Err(error) => {
-                    app.status = format!("저장된 주행 정책을 불러오지 못했습니다: {error}");
-                }
-            }
+        app.refresh_saved_models();
+        let initial_path = app.active_model_path();
+        if initial_path.is_file() {
+            app.try_load_policy(&initial_path);
+        } else if let Some(first) = app.saved_models.first().cloned() {
+            app.select_saved_model(&first);
+            app.try_load_policy(&first.full_path());
         } else if app.legacy_model_path().is_file()
             || app.previous_model_path().is_file()
             || app.previous_stage_model_path().is_file()
         {
             app.status =
-                "이전 주행 모델은 현재 정책과 호환되지 않습니다. v2 학습 정책으로 미세 조정하세요."
+                "이전 주행 모델은 현재 정책과 호환되지 않습니다. 새 물성 모델로 학습하세요."
                     .to_owned();
         }
         app
@@ -93,50 +105,214 @@ impl DrivingLearning {
             .join(format!("speed_trainer.{}", std::env::consts::DLL_EXTENSION))
     }
 
-    fn output_dir(&self) -> PathBuf {
+    fn base_output_dir(&self) -> PathBuf {
         self.project_dir.join("generated").join("driving")
     }
 
-    fn model_path(&self) -> PathBuf {
-        let reverse_tuned = self.output_dir().join("driving_best_policy_stage_v3.pt");
-        if reverse_tuned.is_file() {
-            reverse_tuned
+    fn models_root_dir(&self) -> PathBuf {
+        self.base_output_dir().join("models")
+    }
+
+    fn profile_output_dir(&self) -> PathBuf {
+        self.models_root_dir().join(self.physics.profile_key())
+    }
+
+    fn active_output_dir(&self) -> PathBuf {
+        self.profile_output_dir()
+    }
+
+    fn resolve_model_path(&self, dir: &Path, filename: &str) -> PathBuf {
+        let trimmed = filename.trim();
+        let candidate = if trimmed.is_empty() {
+            dir.join(DEFAULT_BEST_MODEL_FILE)
         } else {
-            let best_v2 = self.output_dir().join("driving_best_policy_stage_v2.pt");
-            if best_v2.is_file() {
-                best_v2
+            let path = PathBuf::from(trimmed);
+            if path.is_absolute() {
+                path
             } else {
-                self.output_dir().join("driving_policy_stage_v2.pt")
+                dir.join(path)
+            }
+        };
+        candidate
+    }
+
+    fn active_model_path(&self) -> PathBuf {
+        if let Some(custom) = &self.custom_model_path {
+            let trimmed = self.model_filename.trim();
+            if trimmed.is_empty() {
+                return custom.clone();
+            }
+            if let Some(parent) = custom.parent() {
+                return self.resolve_model_path(parent, trimmed);
+            }
+            return self.resolve_model_path(&self.base_output_dir(), trimmed);
+        }
+        let profile_dir = self.profile_output_dir();
+        let profile_candidate = self.resolve_model_path(&profile_dir, &self.model_filename);
+        if profile_candidate.is_file() {
+            return profile_candidate;
+        }
+        let base_candidate = self.resolve_model_path(&self.base_output_dir(), &self.model_filename);
+        if base_candidate.is_file() {
+            return base_candidate;
+        }
+        profile_candidate
+    }
+
+    fn training_model_path(&self) -> PathBuf {
+        self.active_output_dir().join(DEFAULT_LATEST_MODEL_FILE)
+    }
+
+    fn legacy_model_path(&self) -> PathBuf {
+        self.base_output_dir().join("driving_policy.pt")
+    }
+
+    fn previous_model_path(&self) -> PathBuf {
+        self.active_output_dir()
+            .join("driving_best_policy_stage_v2.pt")
+    }
+
+    fn previous_stage_model_path(&self) -> PathBuf {
+        self.active_output_dir().join("driving_policy_stage_v2.pt")
+    }
+
+    fn metrics_path(&self) -> PathBuf {
+        self.active_output_dir()
+            .join("driving_curriculum_metrics_v3.csv")
+    }
+
+    fn curriculum_path(&self) -> PathBuf {
+        self.active_output_dir()
+            .join("driving_curriculum_state_v3.csv")
+    }
+
+    fn refresh_saved_models(&mut self) {
+        let mut entries = Vec::new();
+        let models_root = self.models_root_dir();
+        if let Ok(read_dir) = fs::read_dir(&models_root) {
+            let mut dirs: Vec<_> = read_dir
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.path())
+                .filter(|path| path.is_dir())
+                .collect();
+            dirs.sort();
+            for dir in dirs {
+                let key = dir
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("unknown")
+                    .to_owned();
+                let has_physics = dir.join(PHYSICS_CONFIG_FILE).is_file();
+                for filename in [DEFAULT_BEST_MODEL_FILE, DEFAULT_LATEST_MODEL_FILE] {
+                    if dir.join(filename).is_file() {
+                        entries.push(SavedModelEntry {
+                            label: format!("[물성] {key} / {filename}"),
+                            dir: dir.clone(),
+                            filename: filename.to_owned(),
+                            has_physics,
+                        });
+                    }
+                }
+                if let Ok(files) = fs::read_dir(&dir) {
+                    let mut extra: Vec<_> = files
+                        .filter_map(|entry| entry.ok())
+                        .map(|entry| entry.path())
+                        .filter(|path| {
+                            path.is_file()
+                                && path.extension().and_then(|ext| ext.to_str()) == Some("pt")
+                        })
+                        .collect();
+                    extra.sort();
+                    for path in extra {
+                        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                            continue;
+                        };
+                        if name == DEFAULT_BEST_MODEL_FILE || name == DEFAULT_LATEST_MODEL_FILE {
+                            continue;
+                        }
+                        entries.push(SavedModelEntry {
+                            label: format!("[물성] {key} / {name}"),
+                            dir: dir.clone(),
+                            filename: name.to_owned(),
+                            has_physics,
+                        });
+                    }
+                }
+            }
+        }
+
+        let base_dir = self.base_output_dir();
+        for filename in [
+            DEFAULT_BEST_MODEL_FILE,
+            DEFAULT_LATEST_MODEL_FILE,
+            "driving_best_policy_stage_v2.pt",
+            "driving_policy_stage_v2.pt",
+        ] {
+            if base_dir.join(filename).is_file() {
+                entries.push(SavedModelEntry {
+                    label: format!("[기본] {filename}"),
+                    dir: base_dir.clone(),
+                    filename: filename.to_owned(),
+                    has_physics: base_dir.join(PHYSICS_CONFIG_FILE).is_file(),
+                });
+            }
+        }
+        self.saved_models = entries;
+    }
+
+    fn select_saved_model(&mut self, entry: &SavedModelEntry) {
+        self.model_filename = entry.filename.clone();
+        self.custom_model_path = Some(entry.full_path());
+        if entry.has_physics {
+            let physics_path = entry.dir.join(PHYSICS_CONFIG_FILE);
+            match VehiclePhysics::load_from_file(&physics_path) {
+                Ok(loaded) => {
+                    self.physics = loaded;
+                    self.custom_model_path = Some(entry.full_path());
+                }
+                Err(error) => {
+                    self.status = format!("모델 물성 불러오기 실패: {error}");
+                }
+            }
+        }
+        let target = entry.full_path();
+        self.try_load_policy(&target);
+    }
+
+    fn try_load_policy(&mut self, path: &Path) -> bool {
+        match load_driving_policy(&self.library_path(), path) {
+            Ok(()) => {
+                self.model_loaded = true;
+                self.loaded_model_path = Some(path.to_path_buf());
+                self.status = format!("모델을 불러왔습니다: {}", path.display());
+                true
+            }
+            Err(error) => {
+                self.model_loaded = false;
+                self.loaded_model_path = None;
+                self.status = format!("저장된 주행 정책을 불러오지 못했습니다: {error}");
+                false
             }
         }
     }
 
-    fn training_model_path(&self) -> PathBuf {
-        self.output_dir().join("driving_policy_stage_v3.pt")
-    }
-
-    fn legacy_model_path(&self) -> PathBuf {
-        self.output_dir().join("driving_policy.pt")
-    }
-
-    fn previous_model_path(&self) -> PathBuf {
-        self.output_dir().join("driving_best_policy_stage_v2.pt")
-    }
-
-    fn previous_stage_model_path(&self) -> PathBuf {
-        self.output_dir().join("driving_policy_stage_v2.pt")
-    }
-
-    fn has_v2_model(&self) -> bool {
-        self.previous_model_path().is_file() || self.previous_stage_model_path().is_file()
-    }
-
-    fn metrics_path(&self) -> PathBuf {
-        self.output_dir().join("driving_curriculum_metrics_v3.csv")
-    }
-
-    fn curriculum_path(&self) -> PathBuf {
-        self.output_dir().join("driving_curriculum_state_v3.csv")
+    fn on_physics_changed(&mut self) {
+        self.custom_model_path = None;
+        let path = self.active_model_path();
+        if self.loaded_model_path.as_deref() != Some(path.as_path()) {
+            self.model_loaded = path.is_file() && self.loaded_model_path.as_deref() == Some(path.as_path());
+            if path.is_file() {
+                self.status = format!(
+                    "물성 프로필 {}의 기존 모델이 있습니다.",
+                    self.physics.profile_key()
+                );
+            } else {
+                self.status = format!(
+                    "물성 프로필 {}의 모델이 없습니다. 학습을 시작해 새 모델을 생성하세요.",
+                    self.physics.profile_key()
+                );
+            }
+        }
     }
 
     fn start_training(&mut self, resume: bool) {
@@ -148,41 +324,43 @@ impl DrivingLearning {
             );
             return;
         }
+        let output_dir = self.profile_output_dir();
         if resume
-            && (!self.training_model_path().is_file()
-                || !self.metrics_path().is_file()
-                || !self.curriculum_path().is_file())
+            && (!output_dir.join(DEFAULT_LATEST_MODEL_FILE).is_file()
+                || !output_dir.join("driving_curriculum_metrics_v3.csv").is_file()
+                || !output_dir.join("driving_curriculum_state_v3.csv").is_file())
         {
             self.status =
-                "이어 학습할 최신 정책, 학습 이력, 단계 상태 파일이 모두 필요합니다.".to_owned();
+                "현재 물성 모델에 이어 학습할 정책, 학습 이력, 단계 상태 파일이 모두 필요합니다."
+                    .to_owned();
             return;
         }
-        let initialized_from_v2 = self.has_v2_model();
         if let Err(error) = set_training_cancel(&library_path, DRIVING_TRAINING_KIND, false) {
             self.status = format!("학습 중지 상태 초기화 실패: {error}");
             return;
         }
 
         let (sender, receiver) = mpsc::channel();
-        let output_dir = self.output_dir();
         let episodes = self.episodes;
         let obstacle_count = self.obstacle_count;
         let seed = self.seed;
         let goal_x = self.goal_x;
         let goal_y = self.goal_y;
-        let mass_kg = self.mass_kg;
-        let steering_degrees = self.steering_degrees;
+        let physics = self.physics;
+        let profile_key = physics.profile_key();
+        self.custom_model_path = None;
+        self.model_filename = DEFAULT_BEST_MODEL_FILE.to_owned();
+        let worker_output_dir = output_dir.clone();
         thread::spawn(move || {
-            let result = run_driving_training(
+            let result = run_driving_training_with_physics(
                 &library_path,
-                &output_dir,
+                &worker_output_dir,
                 episodes,
                 obstacle_count,
                 seed,
                 goal_x,
                 goal_y,
-                mass_kg,
-                steering_degrees,
+                &physics,
                 resume,
                 &sender,
             );
@@ -196,11 +374,9 @@ impl DrivingLearning {
         self.snapshot = None;
         self.log.clear();
         self.status = if resume {
-            "저장된 전진·후진 학습을 이어갑니다.".to_owned()
-        } else if initialized_from_v2 {
-            "기존 v2 모델을 기반으로 전진·후진 미세 조정을 시작했습니다.".to_owned()
+            format!("물성 프로필 {profile_key} 학습을 이어갑니다.")
         } else {
-            "기존 모델이 없어 무작위 초기화로 전진·후진 기본 학습을 시작했습니다.".to_owned()
+            format!("물성 프로필 {profile_key} 전용 모델 학습을 시작했습니다.")
         };
     }
 
@@ -221,36 +397,23 @@ impl DrivingLearning {
                     self.receiver = None;
                     self.training = false;
                     self.stop_requested = false;
+                    self.refresh_saved_models();
+                    let active_path = self.active_model_path();
                     match result {
                         Ok(TrainingOutcome::Completed) => {
-                            match load_driving_policy(&self.library_path(), &self.model_path()) {
-                                Ok(()) => {
-                                    self.model_loaded = true;
-                                    self.status =
-                                    "학습 완료. 저장된 정책으로 주행 시뮬레이션을 실행할 수 있습니다."
-                                        .to_owned();
-                                }
-                                Err(error) => {
-                                    self.model_loaded = false;
-                                    self.status = format!(
-                                    "학습은 완료했지만 주행 정책을 불러오지 못했습니다: {error}"
+                            if self.try_load_policy(&active_path) {
+                                self.status = format!(
+                                    "학습 완료 ({}). 현재 모델로 주행 시뮬레이션을 실행할 수 있습니다.",
+                                    self.physics.profile_key()
                                 );
-                                }
                             }
                         }
                         Ok(TrainingOutcome::Cancelled) => {
-                            match load_driving_policy(&self.library_path(), &self.model_path()) {
-                                Ok(()) => {
-                                    self.model_loaded = true;
-                                    self.status = "학습을 중지했습니다. 완료한 에피소드까지 저장했고 이어서 학습할 수 있습니다."
-                                        .to_owned();
-                                }
-                                Err(error) => {
-                                    self.model_loaded = false;
-                                    self.status = format!(
-                                        "학습은 중지했지만 저장된 정책을 불러오지 못했습니다: {error}"
-                                    );
-                                }
+                            if active_path.is_file() && self.try_load_policy(&active_path) {
+                                self.status = "학습을 중지했습니다. 완료한 에피소드까지 저장했고 이어서 학습할 수 있습니다."
+                                    .to_owned();
+                            } else {
+                                self.status = "학습을 중지했습니다.".to_owned();
                             }
                         }
                         Err(error) => {
@@ -267,23 +430,28 @@ impl DrivingLearning {
     }
 
     fn start_simulation(&mut self) {
-        if !self.model_loaded {
-            match load_driving_policy(&self.library_path(), &self.model_path()) {
-                Ok(()) => self.model_loaded = true,
-                Err(error) => {
-                    self.status = format!("주행 정책 로드 실패: {error}");
-                    return;
-                }
+        let model_path = self.active_model_path();
+        if !model_path.is_file() {
+            self.model_loaded = false;
+            self.loaded_model_path = None;
+            self.status = format!(
+                "설정된 모델 파일을 찾을 수 없습니다: {}",
+                model_path.display()
+            );
+            return;
+        }
+        if self.loaded_model_path.as_deref() != Some(model_path.as_path()) || !self.model_loaded {
+            if !self.try_load_policy(&model_path) {
+                return;
             }
         }
-        match start_driving_simulation(
+        match start_driving_simulation_with_physics(
             &self.library_path(),
             self.seed,
             self.obstacle_count,
             self.goal_x,
             self.goal_y,
-            self.mass_kg,
-            self.steering_degrees,
+            &self.physics,
         ) {
             Ok(snapshot) => {
                 self.trajectory.clear();
@@ -294,7 +462,14 @@ impl DrivingLearning {
                 self.status = if snapshot.success != 0 {
                     "차량이 이미 목적지 안에 있습니다. 도착으로 판정했습니다.".to_owned()
                 } else {
-                    format!("시드 {}로 새 주행 에피소드를 시작했습니다.", self.seed)
+                    format!(
+                        "시드 {} · 모델 {}로 주행 시뮬레이션을 시작했습니다.",
+                        self.seed,
+                        model_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("unknown")
+                    )
                 };
             }
             Err(error) => self.status = format!("주행 시뮬레이션 시작 실패: {error}"),
@@ -339,6 +514,197 @@ impl DrivingLearning {
         self.last_update = Instant::now();
     }
 
+    fn draw_physics_editor(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut changed = false;
+        let p = &mut self.physics;
+
+        egui::CollapsingHeader::new("차체 · 조향 물성")
+            .default_open(true)
+            .show(ui, |ui| {
+                changed |= ui
+                    .add(egui::Slider::new(&mut p.mass_kg, 500.0..=8000.0).text("차량 질량 (kg)"))
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut p.max_steering_degrees, 10.0..=45.0)
+                            .text("최대 조향각 (도)"),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut p.vehicle_radius_m, 0.5..=4.0)
+                            .text("차량 반경 (m)"),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut p.front_axle_distance_m, 0.4..=4.0)
+                            .text("전축 거리 (m)"),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut p.rear_axle_distance_m, 0.4..=4.0)
+                            .text("후축 거리 (m)"),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut p.steering_time_constant_s, 0.05..=1.0)
+                            .text("조향 시정수 (s)"),
+                    )
+                    .changed();
+            });
+
+        egui::CollapsingHeader::new("타이어 · 주행 저항")
+            .default_open(false)
+            .show(ui, |ui| {
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut p.tire_friction_coefficient, 0.2..=2.0)
+                            .text("타이어 마찰계수 (μ)"),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut p.front_cornering_stiffness_n_rad, 10000.0..=200000.0)
+                            .text("전륜 코너링 강성 (N/rad)"),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut p.rear_cornering_stiffness_n_rad, 10000.0..=200000.0)
+                            .text("후륜 코너링 강성 (N/rad)"),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut p.rolling_resistance_coeff, 0.001..=0.1)
+                            .text("구름 저항 계수"),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut p.aero_drag_coeff, 0.05..=3.0)
+                            .text("공기 저항 계수"),
+                    )
+                    .changed();
+            });
+
+        egui::CollapsingHeader::new("구동 · 제동 · 속도 한계")
+            .default_open(false)
+            .show(ui, |ui| {
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut p.max_drive_force_n, 1000.0..=30000.0)
+                            .text("최대 전진 구동력 (N)"),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut p.max_reverse_force_n, 500.0..=15000.0)
+                            .text("최대 후진 구동력 (N)"),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut p.max_brake_force_n, 2000.0..=50000.0)
+                            .text("최대 제동력 (N)"),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut p.max_forward_speed_mps, 5.0..=60.0)
+                            .text("최대 전진 속도 (m/s)"),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut p.max_reverse_speed_mps, 2.0..=20.0)
+                            .text("최대 후진 속도 (m/s)"),
+                    )
+                    .changed();
+            });
+
+        if ui.button("기본 물성값으로 복원").clicked() {
+            self.physics = VehiclePhysics::default();
+            changed = true;
+        }
+        changed
+    }
+
+    fn draw_model_selector(&mut self, ui: &mut egui::Ui, inputs_enabled: bool) {
+        ui.separator();
+        ui.strong("모델 및 파일명 설정");
+        let profile_key = self.physics.profile_key();
+        ui.label(format!("현재 물성 키: {profile_key}"));
+
+        ui.add_enabled_ui(inputs_enabled, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("모델 파일명");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.model_filename)
+                            .desired_width(210.0)
+                            .hint_text(DEFAULT_BEST_MODEL_FILE),
+                    )
+                    .changed()
+                {
+                    let active_path = self.active_model_path();
+                    self.model_loaded = self.loaded_model_path.as_deref()
+                        == Some(active_path.as_path())
+                        && active_path.is_file();
+                }
+            });
+
+            if ui.button("저장된 모델 목록 새로고침").clicked() {
+                self.refresh_saved_models();
+            }
+
+            let active_path = self.active_model_path();
+            let current_label = self
+                .saved_models
+                .iter()
+                .find(|entry| entry.full_path() == active_path)
+                .map(|entry| entry.label.clone())
+                .unwrap_or_else(|| "저장된 모델 선택...".to_owned());
+
+            let mut selected: Option<SavedModelEntry> = None;
+            egui::ComboBox::from_id_salt("saved_driving_models")
+                .selected_text(current_label)
+                .width(280.0)
+                .show_ui(ui, |ui| {
+                    for entry in &self.saved_models {
+                        let is_selected = entry.full_path() == active_path;
+                        if ui.selectable_label(is_selected, &entry.label).clicked() {
+                            selected = Some(entry.clone());
+                        }
+                    }
+                });
+            if let Some(entry) = selected {
+                self.select_saved_model(&entry);
+            }
+        });
+
+        let active_path = self.active_model_path();
+        let display_name = active_path
+            .strip_prefix(&self.project_dir)
+            .map(|rel| rel.display().to_string())
+            .unwrap_or_else(|_| active_path.display().to_string());
+        ui.label(format!("사용 경로: {display_name}"));
+        if active_path.is_file() {
+            ui.colored_label(
+                egui::Color32::from_rgb(30, 120, 50),
+                "모델 파일 확인됨 (시뮬레이션 가능)",
+            );
+        } else {
+            ui.colored_label(
+                egui::Color32::from_rgb(170, 90, 20),
+                "해당 물성/파일명의 모델 파일이 없습니다.",
+            );
+        }
+    }
+
     pub(super) fn update(&mut self, context: &egui::Context, click_to_drive: bool) {
         self.poll_training();
         if self.simulation_running && self.last_update.elapsed() >= SIMULATION_INTERVAL {
@@ -349,34 +715,26 @@ impl DrivingLearning {
         }
 
         egui::SidePanel::left("driving_controls")
-            .default_width(320.0)
+            .default_width(340.0)
             .resizable(true)
             .show(context, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     if click_to_drive {
                         ui.heading("학습된 정책으로 목적지 주행");
-                        ui.label("맵을 클릭하면 학습된 PPO 차량이 해당 위치를 향해 실시간으로 주행합니다.");
-                        ui.label(if self.model_loaded {
-                            "2번 탭에서 학습된 주행 정책을 사용합니다."
-                        } else {
-                            "2번 탭에서 먼저 주행 정책을 학습하거나 저장된 정책을 준비하세요."
-                        });
+                        ui.label("맵을 클릭하면 선택된 모델과 현재 차량 물성으로 해당 위치를 향해 주행합니다.");
                     } else {
                         ui.heading("차량 주행 학습");
-                        ui.label("전진·후진 전문가 시범과 PPO 학습을 결합하고, 성공률에 따라 난이도를 조절합니다.");
-                        ui.label(if self.has_v2_model() {
-                            "시작 시 기존 v2 모델의 가중치를 이어받습니다."
-                        } else {
-                            "기존 v2 모델이 없어 처음부터 전진·후진 기본 학습을 진행합니다."
-                        });
-                        ui.label("기본 목적지 숙달 후 주변 맵, 전체 맵 순서로 진행합니다.");
+                        ui.label("물성별로 독립된 주행 정책 모델을 생성·저장하며, 현재 선택된 모델과 파일명으로 시뮬레이션합니다.");
                         ui.label("승급 기준: 기본 90%, 주변 맵 85%+기본 85%, 전체 맵 90%+어려운 맵 80%+기본 85%; 각 기준 2회 연속 통과.");
                     }
                     ui.separator();
                     let inputs_enabled = !self.training && !self.simulation_running;
                     if !click_to_drive {
                         ui.add_enabled_ui(inputs_enabled, |ui| {
-                            ui.add(egui::Slider::new(&mut self.episodes, 1..=5000).text("학습 에피소드"));
+                            ui.add(
+                                egui::Slider::new(&mut self.episodes, 1..=5000)
+                                    .text("학습 에피소드"),
+                            );
                             ui.add(
                                 egui::Slider::new(&mut self.obstacle_count, 0..=64)
                                     .text("최대 랜덤 장애물 수"),
@@ -393,17 +751,14 @@ impl DrivingLearning {
                                 egui::Slider::new(&mut self.goal_y, 10.0..=95.0)
                                     .text("목적지 Y (m)"),
                             );
-                            ui.add(
-                                egui::Slider::new(&mut self.mass_kg, 500.0..=8000.0)
-                                    .text("차량 질량 (kg)"),
-                            );
-                            ui.add(
-                                egui::Slider::new(&mut self.steering_degrees, 10.0..=45.0)
-                                    .text("최대 조향각 (도)"),
-                            );
+                            if self.draw_physics_editor(ui) {
+                                self.on_physics_changed();
+                            }
                         });
-                        ui.label("차량 질량과 최대 조향각은 이 학습 전체에서 고정됩니다.");
                     }
+                    self.draw_model_selector(ui, inputs_enabled);
+                    ui.separator();
+                    let active_model_exists = self.active_model_path().is_file();
                     ui.vertical(|ui| {
                         if self.training {
                             if ui
@@ -436,15 +791,10 @@ impl DrivingLearning {
                             }
                         }
                         if !click_to_drive {
-                            let start_label = if self.has_v2_model() {
-                                "기존 v2 기반 전진·후진 미세 조정 시작"
-                            } else {
-                                "처음부터 전진·후진 기본 학습 시작"
-                            };
                             if ui
                                 .add_enabled(
                                     !self.training && !self.simulation_running,
-                                    egui::Button::new(start_label),
+                                    egui::Button::new("현재 물성으로 새 모델 학습 시작"),
                                 )
                                 .clicked()
                             {
@@ -452,12 +802,12 @@ impl DrivingLearning {
                             }
                             if ui
                                 .add_enabled(
-                                    self.model_loaded
+                                    self.training_model_path().is_file()
                                         && self.metrics_path().is_file()
                                         && self.curriculum_path().is_file()
                                         && !self.training
                                         && !self.simulation_running,
-                                    egui::Button::new("전진·후진 학습 이어가기"),
+                                    egui::Button::new("현재 물성 모델 학습 이어가기"),
                                 )
                                 .clicked()
                             {
@@ -466,7 +816,7 @@ impl DrivingLearning {
                         }
                         if ui
                             .add_enabled(
-                                self.model_loaded
+                                active_model_exists
                                     && !self.training
                                     && (click_to_drive || !self.simulation_running),
                                 egui::Button::new(if click_to_drive {
@@ -476,7 +826,7 @@ impl DrivingLearning {
                                         "시뮬레이션 시작"
                                     }
                                 } else {
-                                    "주행 시뮬레이션 시작"
+                                    "현재 모델로 주행 시뮬레이션 시작"
                                 }),
                             )
                             .clicked()
@@ -490,10 +840,7 @@ impl DrivingLearning {
                     }
                     if let Some(snapshot) = self.snapshot {
                         ui.separator();
-                        ui.label(format!(
-                            "고정 사양: 질량 {:.0}kg · 최대 조향각 {:.1}°",
-                            self.mass_kg, self.steering_degrees
-                        ));
+                        ui.label(format!("고정 물성: {}", self.physics.summary()));
                         ui.label(format!(
                             "위치 ({:.1}, {:.1})m · 속도 {:.1} km/h",
                             snapshot.x,
@@ -554,12 +901,16 @@ impl DrivingLearning {
             ui.label(if click_to_drive {
                 "맵 안의 원하는 지점을 클릭해 목적지를 변경하세요."
             } else {
-                "차량 입력: 질량·조향 한계 | 센서: 가속도·자이로·장애물 거리"
+                "차량 물성(질량·조향·반경·축거·타이어·저항·구동·제동·속도)별 독립 모델 지원"
             });
             if let Some(snapshot) = self.snapshot {
-                if let Some((goal_x, goal_y)) =
-                    draw_map(ui, &snapshot, &self.trajectory, click_to_drive)
-                {
+                if let Some((goal_x, goal_y)) = draw_map(
+                    ui,
+                    &snapshot,
+                    &self.trajectory,
+                    self.physics.vehicle_radius_m,
+                    click_to_drive,
+                ) {
                     match set_driving_simulation_goal(
                         &self.library_path(),
                         snapshot,
@@ -581,9 +932,9 @@ impl DrivingLearning {
                 }
             } else {
                 ui.label(if click_to_drive {
-                    "2번 탭에서 학습된 정책을 불러온 뒤 시뮬레이션을 시작하세요."
+                    "저장된 모델을 선택하거나 2번 탭에서 학습한 뒤 시뮬레이션을 시작하세요."
                 } else {
-                    "학습을 완료한 뒤 주행 시뮬레이션을 시작하세요."
+                    "물성을 설정하고 학습을 완료한 뒤, 선택된 모델로 주행 시뮬레이션을 시작하세요."
                 });
             }
         });
@@ -594,6 +945,7 @@ fn draw_map(
     ui: &mut egui::Ui,
     snapshot: &DrivingSnapshot,
     trajectory: &[egui::Pos2],
+    vehicle_radius_m: f32,
     clickable: bool,
 ) -> Option<(f32, f32)> {
     let available_size = ui.available_size();
@@ -658,7 +1010,7 @@ fn draw_map(
         egui::Stroke::new(2.0_f32, egui::Color32::DARK_GREEN),
     );
     let car = point(snapshot.x, snapshot.y);
-    let size = map.width() / MAP_SIZE * 2.2;
+    let size = map.width() / MAP_SIZE * (vehicle_radius_m * 1.7).max(1.5);
     let forward = egui::vec2(snapshot.heading_rad.cos(), -snapshot.heading_rad.sin());
     let side = egui::vec2(-forward.y, forward.x);
     painter.add(egui::Shape::convex_polygon(

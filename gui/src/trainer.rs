@@ -30,6 +30,7 @@ type RunTraining = unsafe extern "C" fn(
 type LoadSavedModels = unsafe extern "C" fn(*const *const c_char, usize, *mut c_char, usize) -> i32;
 type RunSavedModelsStep =
     unsafe extern "C" fn(f32, *mut f32, *mut f32, *mut f32, usize, *mut c_char, usize) -> i32;
+#[cfg(test)]
 type RunDrivingTraining = unsafe extern "C" fn(
     *const c_char,
     i32,
@@ -45,7 +46,22 @@ type RunDrivingTraining = unsafe extern "C" fn(
     *mut c_char,
     usize,
 ) -> i32;
+type RunDrivingTrainingWithPhysics = unsafe extern "C" fn(
+    *const c_char,
+    i32,
+    i32,
+    u32,
+    f32,
+    f32,
+    *const VehiclePhysics,
+    i32,
+    TrainingLogCallback,
+    *mut c_void,
+    *mut c_char,
+    usize,
+) -> i32;
 type LoadDrivingPolicy = unsafe extern "C" fn(*const c_char, *mut c_char, usize) -> i32;
+#[cfg(test)]
 type StartDrivingSimulation = unsafe extern "C" fn(
     u32,
     i32,
@@ -57,9 +73,153 @@ type StartDrivingSimulation = unsafe extern "C" fn(
     *mut c_char,
     usize,
 ) -> i32;
+type StartDrivingSimulationWithPhysics = unsafe extern "C" fn(
+    u32,
+    i32,
+    f32,
+    f32,
+    *const VehiclePhysics,
+    *mut DrivingSnapshot,
+    *mut c_char,
+    usize,
+) -> i32;
 type StepDrivingSimulation = unsafe extern "C" fn(*mut DrivingSnapshot, *mut c_char, usize) -> i32;
 type SetDrivingSimulationGoal =
     unsafe extern "C" fn(f32, f32, *mut DrivingSnapshot, *mut c_char, usize) -> i32;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct VehiclePhysics {
+    pub(super) mass_kg: f32,
+    pub(super) max_steering_degrees: f32,
+    pub(super) vehicle_radius_m: f32,
+    pub(super) front_axle_distance_m: f32,
+    pub(super) rear_axle_distance_m: f32,
+    pub(super) steering_time_constant_s: f32,
+    pub(super) tire_friction_coefficient: f32,
+    pub(super) front_cornering_stiffness_n_rad: f32,
+    pub(super) rear_cornering_stiffness_n_rad: f32,
+    pub(super) rolling_resistance_coeff: f32,
+    pub(super) aero_drag_coeff: f32,
+    pub(super) max_drive_force_n: f32,
+    pub(super) max_reverse_force_n: f32,
+    pub(super) max_brake_force_n: f32,
+    pub(super) max_forward_speed_mps: f32,
+    pub(super) max_reverse_speed_mps: f32,
+}
+
+impl Default for VehiclePhysics {
+    fn default() -> Self {
+        Self {
+            mass_kg: 1500.0,
+            max_steering_degrees: 35.0,
+            vehicle_radius_m: 1.3,
+            front_axle_distance_m: 1.2,
+            rear_axle_distance_m: 1.5,
+            steering_time_constant_s: 0.18,
+            tire_friction_coefficient: 0.9,
+            front_cornering_stiffness_n_rad: 65000.0,
+            rear_cornering_stiffness_n_rad: 70000.0,
+            rolling_resistance_coeff: 0.015,
+            aero_drag_coeff: 0.42,
+            max_drive_force_n: 6000.0,
+            max_reverse_force_n: 3500.0,
+            max_brake_force_n: 12000.0,
+            max_forward_speed_mps: 30.0,
+            max_reverse_speed_mps: 8.0,
+        }
+    }
+}
+
+impl VehiclePhysics {
+    pub(super) fn profile_key(&self) -> String {
+        let mut hash: u64 = 0xcbf29ce484222325;
+        let fields = [
+            self.mass_kg,
+            self.max_steering_degrees,
+            self.vehicle_radius_m,
+            self.front_axle_distance_m,
+            self.rear_axle_distance_m,
+            self.steering_time_constant_s,
+            self.tire_friction_coefficient,
+            self.front_cornering_stiffness_n_rad,
+            self.rear_cornering_stiffness_n_rad,
+            self.rolling_resistance_coeff,
+            self.aero_drag_coeff,
+            self.max_drive_force_n,
+            self.max_reverse_force_n,
+            self.max_brake_force_n,
+            self.max_forward_speed_mps,
+            self.max_reverse_speed_mps,
+        ];
+        for value in fields {
+            let quantized = (value * 1000.0).round() as i32;
+            for byte in quantized.to_le_bytes() {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+        }
+        format!(
+            "m{:.0}_s{:.0}_r{:.1}_mu{:.2}_{:08x}",
+            self.mass_kg,
+            self.max_steering_degrees,
+            self.vehicle_radius_m,
+            self.tire_friction_coefficient,
+            (hash & 0xffff_ffff) as u32
+        )
+        .replace('.', "p")
+    }
+
+    pub(super) fn load_from_file(path: &Path) -> Result<Self, String> {
+        let contents = std::fs::read_to_string(path)
+            .map_err(|error| format!("차량 물성 설정 파일을 읽지 못했습니다: {error}"))?;
+        let mut physics = Self::default();
+        for line in contents.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let parsed = value
+                .trim()
+                .parse::<f32>()
+                .map_err(|error| format!("차량 물성 값 파싱 실패 ({key}): {error}"))?;
+            match key.trim() {
+                "mass_kg" => physics.mass_kg = parsed,
+                "max_steering_degrees" => physics.max_steering_degrees = parsed,
+                "vehicle_radius_m" => physics.vehicle_radius_m = parsed,
+                "front_axle_distance_m" => physics.front_axle_distance_m = parsed,
+                "rear_axle_distance_m" => physics.rear_axle_distance_m = parsed,
+                "steering_time_constant_s" => physics.steering_time_constant_s = parsed,
+                "tire_friction_coefficient" => physics.tire_friction_coefficient = parsed,
+                "front_cornering_stiffness_n_rad" => {
+                    physics.front_cornering_stiffness_n_rad = parsed
+                }
+                "rear_cornering_stiffness_n_rad" => {
+                    physics.rear_cornering_stiffness_n_rad = parsed
+                }
+                "rolling_resistance_coeff" => physics.rolling_resistance_coeff = parsed,
+                "aero_drag_coeff" => physics.aero_drag_coeff = parsed,
+                "max_drive_force_n" => physics.max_drive_force_n = parsed,
+                "max_reverse_force_n" => physics.max_reverse_force_n = parsed,
+                "max_brake_force_n" => physics.max_brake_force_n = parsed,
+                "max_forward_speed_mps" => physics.max_forward_speed_mps = parsed,
+                "max_reverse_speed_mps" => physics.max_reverse_speed_mps = parsed,
+                _ => {}
+            }
+        }
+        Ok(physics)
+    }
+
+    pub(super) fn summary(&self) -> String {
+        format!(
+            "질량 {:.0}kg · 조향 {:.1}° · 반경 {:.2}m · 축거 {:.2}m · 마찰 {:.2}",
+            self.mass_kg,
+            self.max_steering_degrees,
+            self.vehicle_radius_m,
+            self.front_axle_distance_m + self.rear_axle_distance_m,
+            self.tire_friction_coefficient
+        )
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -227,6 +387,7 @@ pub(super) fn set_training_cancel(
     }
 }
 
+#[cfg(test)]
 pub(super) fn run_driving_training(
     library_path: &Path,
     output_dir: &Path,
@@ -279,6 +440,57 @@ pub(super) fn run_driving_training(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_driving_training_with_physics(
+    library_path: &Path,
+    output_dir: &Path,
+    episodes: i32,
+    obstacle_count: i32,
+    seed: u32,
+    goal_x: f32,
+    goal_y: f32,
+    physics: &VehiclePhysics,
+    resume: bool,
+    sender: &Sender<TrainingEvent>,
+) -> Result<TrainingOutcome, String> {
+    let run_training = {
+        let library = load_trainer_library(library_path)?;
+        unsafe {
+            library
+                .as_ref()
+                .expect("trainer library initialized")
+                .get::<RunDrivingTrainingWithPhysics>(b"run_driving_training_with_physics\0")
+                .map(|symbol| *symbol)
+        }
+        .map_err(|error| format!("물성별 주행 학습 함수 연결 실패: {error}"))?
+    };
+
+    let output_path = path_to_c_string(output_dir)?;
+    let mut error_buffer = vec![0_i8; 2048];
+    let sender_ptr = sender as *const Sender<TrainingEvent> as *mut c_void;
+    let result = unsafe {
+        run_training(
+            output_path.as_ptr(),
+            episodes,
+            obstacle_count,
+            seed,
+            goal_x,
+            goal_y,
+            physics,
+            i32::from(resume),
+            on_training_log,
+            sender_ptr,
+            error_buffer.as_mut_ptr(),
+            error_buffer.len(),
+        )
+    };
+    match result {
+        0 => Ok(TrainingOutcome::Completed),
+        2 => Ok(TrainingOutcome::Cancelled),
+        _ => Err(read_ffi_error(&error_buffer, result)),
+    }
+}
+
 pub(super) fn load_driving_policy(library_path: &Path, model_path: &Path) -> Result<(), String> {
     if !model_path.is_file() {
         return Err(format!(
@@ -313,6 +525,47 @@ pub(super) fn load_driving_policy(library_path: &Path, model_path: &Path) -> Res
     }
 }
 
+pub(super) fn start_driving_simulation_with_physics(
+    library_path: &Path,
+    seed: u32,
+    obstacle_count: i32,
+    goal_x: f32,
+    goal_y: f32,
+    physics: &VehiclePhysics,
+) -> Result<DrivingSnapshot, String> {
+    let start_simulation = {
+        let library = load_trainer_library(library_path)?;
+        unsafe {
+            library
+                .as_ref()
+                .expect("trainer library initialized")
+                .get::<StartDrivingSimulationWithPhysics>(b"start_driving_simulation_with_physics\0")
+                .map(|symbol| *symbol)
+        }
+        .map_err(|error| format!("물성별 주행 시뮬레이션 초기화 함수 연결 실패: {error}"))?
+    };
+    let mut snapshot = DrivingSnapshot::default();
+    let mut error_buffer = vec![0_i8; 2048];
+    let result = unsafe {
+        start_simulation(
+            seed,
+            obstacle_count,
+            goal_x,
+            goal_y,
+            physics,
+            &mut snapshot,
+            error_buffer.as_mut_ptr(),
+            error_buffer.len(),
+        )
+    };
+    if result == 0 {
+        Ok(snapshot)
+    } else {
+        Err(read_ffi_error(&error_buffer, result))
+    }
+}
+
+#[cfg(test)]
 pub(super) fn start_driving_simulation(
     library_path: &Path,
     seed: u32,

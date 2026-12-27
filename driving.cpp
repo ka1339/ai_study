@@ -31,6 +31,26 @@ extern "C" int is_training_cancel_requested(int training_kind) noexcept;
 
 extern "C"
 {
+struct VehiclePhysics
+{
+    float mass_kg;
+    float max_steering_degrees;
+    float vehicle_radius_m;
+    float front_axle_distance_m;
+    float rear_axle_distance_m;
+    float steering_time_constant_s;
+    float tire_friction_coefficient;
+    float front_cornering_stiffness_n_rad;
+    float rear_cornering_stiffness_n_rad;
+    float rolling_resistance_coeff;
+    float aero_drag_coeff;
+    float max_drive_force_n;
+    float max_reverse_force_n;
+    float max_brake_force_n;
+    float max_forward_speed_mps;
+    float max_reverse_speed_mps;
+};
+
 struct DrivingSnapshot
 {
     float x;
@@ -107,6 +127,7 @@ struct Vehicle
 {
     float mass_kg;
     float max_steering_degrees;
+    VehiclePhysics physics;
     float x = 8.0f;
     float y = 8.0f;
     float heading = 0.0f;
@@ -116,7 +137,124 @@ struct Vehicle
     float longitudinal_acceleration = 0.0f;
     float lateral_acceleration = 0.0f;
     float yaw_rate = 0.0f;
+
+    float wheelbase() const
+    {
+        return physics.front_axle_distance_m + physics.rear_axle_distance_m;
+    }
 };
+
+constexpr char physics_config_filename[] = "vehicle_physics.cfg";
+
+VehiclePhysics default_vehicle_physics()
+{
+    return {
+        1500.0f,
+        35.0f,
+        vehicle_radius,
+        front_axle_distance,
+        rear_axle_distance,
+        steering_time_constant,
+        tire_friction_coefficient,
+        front_cornering_stiffness_n_rad,
+        rear_cornering_stiffness_n_rad,
+        0.015f,
+        0.42f,
+        6000.0f,
+        3500.0f,
+        12000.0f,
+        30.0f,
+        8.0f};
+}
+
+VehiclePhysics physics_from_legacy(float mass_kg, float steering_degrees)
+{
+    auto physics = default_vehicle_physics();
+    physics.mass_kg = mass_kg;
+    physics.max_steering_degrees = steering_degrees;
+    return physics;
+}
+
+bool physics_matches(const VehiclePhysics &a, const VehiclePhysics &b)
+{
+    const auto close = [](float lhs, float rhs) { return std::abs(lhs - rhs) <= 1.0e-4f * std::max(1.0f, std::abs(rhs)); };
+    return close(a.mass_kg, b.mass_kg) &&
+           close(a.max_steering_degrees, b.max_steering_degrees) &&
+           close(a.vehicle_radius_m, b.vehicle_radius_m) &&
+           close(a.front_axle_distance_m, b.front_axle_distance_m) &&
+           close(a.rear_axle_distance_m, b.rear_axle_distance_m) &&
+           close(a.steering_time_constant_s, b.steering_time_constant_s) &&
+           close(a.tire_friction_coefficient, b.tire_friction_coefficient) &&
+           close(a.front_cornering_stiffness_n_rad, b.front_cornering_stiffness_n_rad) &&
+           close(a.rear_cornering_stiffness_n_rad, b.rear_cornering_stiffness_n_rad) &&
+           close(a.rolling_resistance_coeff, b.rolling_resistance_coeff) &&
+           close(a.aero_drag_coeff, b.aero_drag_coeff) &&
+           close(a.max_drive_force_n, b.max_drive_force_n) &&
+           close(a.max_reverse_force_n, b.max_reverse_force_n) &&
+           close(a.max_brake_force_n, b.max_brake_force_n) &&
+           close(a.max_forward_speed_mps, b.max_forward_speed_mps) &&
+           close(a.max_reverse_speed_mps, b.max_reverse_speed_mps);
+}
+
+void write_vehicle_physics_file(const std::filesystem::path &path, const VehiclePhysics &p)
+{
+    std::ofstream file(path, std::ios::trunc);
+    if (!file)
+        throw std::runtime_error("차량 물성 설정 파일을 쓸 수 없습니다: " + path.string());
+    file << std::setprecision(9)
+         << "mass_kg=" << p.mass_kg << '\n'
+         << "max_steering_degrees=" << p.max_steering_degrees << '\n'
+         << "vehicle_radius_m=" << p.vehicle_radius_m << '\n'
+         << "front_axle_distance_m=" << p.front_axle_distance_m << '\n'
+         << "rear_axle_distance_m=" << p.rear_axle_distance_m << '\n'
+         << "steering_time_constant_s=" << p.steering_time_constant_s << '\n'
+         << "tire_friction_coefficient=" << p.tire_friction_coefficient << '\n'
+         << "front_cornering_stiffness_n_rad=" << p.front_cornering_stiffness_n_rad << '\n'
+         << "rear_cornering_stiffness_n_rad=" << p.rear_cornering_stiffness_n_rad << '\n'
+         << "rolling_resistance_coeff=" << p.rolling_resistance_coeff << '\n'
+         << "aero_drag_coeff=" << p.aero_drag_coeff << '\n'
+         << "max_drive_force_n=" << p.max_drive_force_n << '\n'
+         << "max_reverse_force_n=" << p.max_reverse_force_n << '\n'
+         << "max_brake_force_n=" << p.max_brake_force_n << '\n'
+         << "max_forward_speed_mps=" << p.max_forward_speed_mps << '\n'
+         << "max_reverse_speed_mps=" << p.max_reverse_speed_mps << '\n';
+    if (!file)
+        throw std::runtime_error("차량 물성 설정 파일 쓰기에 실패했습니다.");
+}
+
+VehiclePhysics read_vehicle_physics_file(const std::filesystem::path &path)
+{
+    std::ifstream file(path);
+    if (!file)
+        throw std::runtime_error("차량 물성 설정 파일을 열 수 없습니다: " + path.string());
+    auto p = default_vehicle_physics();
+    std::string line;
+    while (std::getline(file, line))
+    {
+        const auto pos = line.find('=');
+        if (pos == std::string::npos)
+            continue;
+        const auto key = line.substr(0, pos);
+        const float value = std::stof(line.substr(pos + 1));
+        if (key == "mass_kg") p.mass_kg = value;
+        else if (key == "max_steering_degrees") p.max_steering_degrees = value;
+        else if (key == "vehicle_radius_m") p.vehicle_radius_m = value;
+        else if (key == "front_axle_distance_m") p.front_axle_distance_m = value;
+        else if (key == "rear_axle_distance_m") p.rear_axle_distance_m = value;
+        else if (key == "steering_time_constant_s") p.steering_time_constant_s = value;
+        else if (key == "tire_friction_coefficient") p.tire_friction_coefficient = value;
+        else if (key == "front_cornering_stiffness_n_rad") p.front_cornering_stiffness_n_rad = value;
+        else if (key == "rear_cornering_stiffness_n_rad") p.rear_cornering_stiffness_n_rad = value;
+        else if (key == "rolling_resistance_coeff") p.rolling_resistance_coeff = value;
+        else if (key == "aero_drag_coeff") p.aero_drag_coeff = value;
+        else if (key == "max_drive_force_n") p.max_drive_force_n = value;
+        else if (key == "max_reverse_force_n") p.max_reverse_force_n = value;
+        else if (key == "max_brake_force_n") p.max_brake_force_n = value;
+        else if (key == "max_forward_speed_mps") p.max_forward_speed_mps = value;
+        else if (key == "max_reverse_speed_mps") p.max_reverse_speed_mps = value;
+    }
+    return p;
+}
 
 struct Action
 {
@@ -175,8 +313,9 @@ struct World
     bool success = false;
 
     World(uint32_t seed, int obstacle_count, float goal_x_value, float goal_y_value,
-          float mass_kg, float steering_degrees, bool interactive = false)
-        : vehicle{mass_kg, steering_degrees}, goal_x(goal_x_value), goal_y(goal_y_value),
+          const VehiclePhysics &physics, bool interactive = false)
+        : vehicle{physics.mass_kg, physics.max_steering_degrees, physics},
+          goal_x(goal_x_value), goal_y(goal_y_value),
           interactive_simulation(interactive)
     {
         std::mt19937 random(seed);
@@ -208,6 +347,13 @@ struct World
         }
     }
 
+    World(uint32_t seed, int obstacle_count, float goal_x_value, float goal_y_value,
+          float mass_kg, float steering_degrees, bool interactive = false)
+        : World(seed, obstacle_count, goal_x_value, goal_y_value,
+                physics_from_legacy(mass_kg, steering_degrees), interactive)
+    {
+    }
+
     float distance_to_goal() const
     {
         return std::hypot(goal_x - vehicle.x, goal_y - vehicle.y);
@@ -220,31 +366,33 @@ struct World
 
     float nearest_obstacle_distance() const
     {
+        const float r = vehicle.physics.vehicle_radius_m;
         float nearest = max_sensor_distance;
         for (const auto &obstacle : obstacles)
         {
             nearest = std::min(
                 nearest,
                 std::max(0.0f, std::hypot(obstacle.x - vehicle.x, obstacle.y - vehicle.y) -
-                                   obstacle.radius - vehicle_radius));
+                                   obstacle.radius - r));
         }
         return nearest;
     }
 
     float ray_distance(float relative_angle) const
     {
+        const float r = vehicle.physics.vehicle_radius_m;
         const float angle = vehicle.heading + relative_angle;
         const float dx = std::cos(angle);
         const float dy = std::sin(angle);
         float nearest = max_sensor_distance;
 
         const float wall_x =
-            dx > 0.0f ? (map_size - vehicle_radius - vehicle.x) / dx
-                      : (dx < 0.0f ? (vehicle.x - vehicle_radius) / -dx
+            dx > 0.0f ? (map_size - r - vehicle.x) / dx
+                      : (dx < 0.0f ? (vehicle.x - r) / -dx
                                    : max_sensor_distance);
         const float wall_y =
-            dy > 0.0f ? (map_size - vehicle_radius - vehicle.y) / dy
-                      : (dy < 0.0f ? (vehicle.y - vehicle_radius) / -dy
+            dy > 0.0f ? (map_size - r - vehicle.y) / dy
+                      : (dy < 0.0f ? (vehicle.y - r) / -dy
                                    : max_sensor_distance);
         nearest = std::min(nearest, std::max(0.0f, std::min(wall_x, wall_y)));
 
@@ -255,7 +403,7 @@ struct World
             const float projected = offset_x * dx + offset_y * dy;
             const float perpendicular_squared =
                 offset_x * offset_x + offset_y * offset_y - projected * projected;
-            const float radius = obstacle.radius + vehicle_radius;
+            const float radius = obstacle.radius + r;
             const float discriminant = radius * radius - perpendicular_squared;
             if (discriminant < 0.0f)
                 continue;
@@ -310,15 +458,17 @@ struct World
         bool collided = false;
         float impact_speed = 0.0f;
         float initial_speed = vehicle.speed;
+        const auto &p = vehicle.physics;
+        const float wb = vehicle.wheelbase();
         const float target_steering_angle =
             steering * vehicle.max_steering_degrees * 0.0174532925f;
         const float front_normal_load =
-            vehicle.mass_kg * 9.81f * rear_axle_distance / wheelbase;
+            vehicle.mass_kg * 9.81f * p.rear_axle_distance_m / wb;
         const float rear_normal_load =
-            vehicle.mass_kg * 9.81f * front_axle_distance / wheelbase;
+            vehicle.mass_kg * 9.81f * p.front_axle_distance_m / wb;
         const float yaw_inertia =
-            vehicle.mass_kg * (front_axle_distance * front_axle_distance +
-                               rear_axle_distance * rear_axle_distance) *
+            vehicle.mass_kg * (p.front_axle_distance_m * p.front_axle_distance_m +
+                               p.rear_axle_distance_m * p.rear_axle_distance_m) *
             0.5f;
 
         for (int substep = 0; substep < physics_substeps; ++substep)
@@ -333,7 +483,7 @@ struct World
                     : (reverse > throttle ? -1.0f : 1.0f);
             vehicle.steering_angle +=
                 (target_steering_angle - vehicle.steering_angle) *
-                physics_time_step / steering_time_constant;
+                physics_time_step / p.steering_time_constant_s;
 
             const float tire_response =
                 std::clamp(std::hypot(vehicle.speed, vehicle.lateral_speed), 0.0f, 1.0f);
@@ -341,48 +491,48 @@ struct World
                 std::remainder(
                     vehicle.steering_angle -
                         std::atan2(vehicle.lateral_speed +
-                                       front_axle_distance * vehicle.yaw_rate,
+                                       p.front_axle_distance_m * vehicle.yaw_rate,
                                    vehicle.speed),
                     3.1415926536f);
             const float rear_slip_angle =
                 std::remainder(
                     -std::atan2(vehicle.lateral_speed -
-                                    rear_axle_distance * vehicle.yaw_rate,
+                                    p.rear_axle_distance_m * vehicle.yaw_rate,
                                 vehicle.speed),
                     3.1415926536f);
             const float max_front_tire_force =
-                tire_friction_coefficient * front_normal_load;
+                p.tire_friction_coefficient * front_normal_load;
             const float max_rear_tire_force =
-                tire_friction_coefficient * rear_normal_load;
+                p.tire_friction_coefficient * rear_normal_load;
             const float front_tire_force = std::clamp(
-                travel_direction * front_cornering_stiffness_n_rad * tire_response *
+                travel_direction * p.front_cornering_stiffness_n_rad * tire_response *
                     front_slip_angle,
                 -max_front_tire_force, max_front_tire_force);
             const float rear_tire_force = std::clamp(
-                travel_direction * rear_cornering_stiffness_n_rad * tire_response *
+                travel_direction * p.rear_cornering_stiffness_n_rad * tire_response *
                     rear_slip_angle,
                 -max_rear_tire_force, max_rear_tire_force);
             const float lateral_tire_force =
                 front_tire_force * std::cos(vehicle.steering_angle) + rear_tire_force;
             const float total_tire_grip =
-                tire_friction_coefficient * vehicle.mass_kg * 9.81f;
+                p.tire_friction_coefficient * vehicle.mass_kg * 9.81f;
             const float available_longitudinal_force = std::sqrt(std::max(
                 0.0f, total_tire_grip * total_tire_grip -
                           lateral_tire_force * lateral_tire_force));
 
             const float rolling_resistance =
                 std::abs(vehicle.speed) > 0.05f
-                    ? 0.015f * vehicle.mass_kg * 9.81f *
+                    ? p.rolling_resistance_coeff * vehicle.mass_kg * 9.81f *
                           std::copysign(1.0f, vehicle.speed)
                     : 0.0f;
             const float aerodynamic_drag =
-                0.42f * vehicle.speed * std::abs(vehicle.speed);
+                p.aero_drag_coeff * vehicle.speed * std::abs(vehicle.speed);
             const float drive_force =
-                std::min(6000.0f * throttle + 3500.0f * reverse,
+                std::min(p.max_drive_force_n * throttle + p.max_reverse_force_n * reverse,
                          available_longitudinal_force);
             const float brake_force =
                 travel_direction *
-                std::min(12000.0f * brake, available_longitudinal_force);
+                std::min(p.max_brake_force_n * brake, available_longitudinal_force);
             const float longitudinal_force =
                 (reverse > throttle ? -drive_force : drive_force) -
                 brake_force - rolling_resistance - aerodynamic_drag;
@@ -398,14 +548,14 @@ struct World
             const float lateral_velocity_acceleration =
                 lateral_force_acceleration - vehicle.speed * vehicle.yaw_rate;
             const float yaw_acceleration =
-                (front_axle_distance * front_tire_force *
+                (p.front_axle_distance_m * front_tire_force *
                      std::cos(vehicle.steering_angle) -
-                 rear_axle_distance * rear_tire_force) /
+                 p.rear_axle_distance_m * rear_tire_force) /
                 yaw_inertia;
 
             vehicle.speed = std::clamp(
                 vehicle.speed + longitudinal_acceleration * physics_time_step,
-                -8.0f, 30.0f);
+                -p.max_reverse_speed_mps, p.max_forward_speed_mps);
             vehicle.lateral_speed = std::clamp(
                 vehicle.lateral_speed + lateral_velocity_acceleration * physics_time_step,
                 -12.0f, 12.0f);
@@ -429,16 +579,17 @@ struct World
 
             float normal_x = 0.0f;
             float normal_y = 0.0f;
-            if (vehicle.x < vehicle_radius || vehicle.x > map_size - vehicle_radius)
-                normal_x = vehicle.x < vehicle_radius ? 1.0f : -1.0f;
-            if (vehicle.y < vehicle_radius || vehicle.y > map_size - vehicle_radius)
-                normal_y = vehicle.y < vehicle_radius ? 1.0f : -1.0f;
+            const float r = vehicle.physics.vehicle_radius_m;
+            if (vehicle.x < r || vehicle.x > map_size - r)
+                normal_x = vehicle.x < r ? 1.0f : -1.0f;
+            if (vehicle.y < r || vehicle.y > map_size - r)
+                normal_y = vehicle.y < r ? 1.0f : -1.0f;
             collided = normal_x != 0.0f || normal_y != 0.0f;
             for (const auto &obstacle : obstacles)
             {
                 const float delta_x = vehicle.x - obstacle.x;
                 const float delta_y = vehicle.y - obstacle.y;
-                const float minimum_distance = obstacle.radius + vehicle_radius;
+                const float minimum_distance = obstacle.radius + r;
                 const float distance = std::hypot(delta_x, delta_y);
                 if (distance < minimum_distance)
                 {
@@ -553,16 +704,17 @@ std::vector<Waypoint> plan_navigation_path(const World &world)
     constexpr int cell_count = grid_size * grid_size;
     constexpr float obstacle_margin = 2.0f;
     constexpr float wall_margin = 1.0f;
+    const float r = world.vehicle.physics.vehicle_radius_m;
     const auto is_blocked = [&](float x, float y)
     {
-        if (x < vehicle_radius + wall_margin || y < vehicle_radius + wall_margin ||
-            x > map_size - vehicle_radius - wall_margin ||
-            y > map_size - vehicle_radius - wall_margin)
+        if (x < r + wall_margin || y < r + wall_margin ||
+            x > map_size - r - wall_margin ||
+            y > map_size - r - wall_margin)
             return true;
         for (const auto &obstacle : world.obstacles)
         {
             const float clearance =
-                obstacle.radius + vehicle_radius + obstacle_margin;
+                obstacle.radius + r + obstacle_margin;
             if (std::hypot(x - obstacle.x, y - obstacle.y) < clearance)
                 return true;
         }
@@ -805,7 +957,7 @@ Action navigation_expert_action(World &world)
 
     const float curvature =
         2.0f * std::sin(bearing_error) / std::max(2.0f, lookahead_distance);
-    const float desired_steering_angle = std::atan(wheelbase * curvature);
+    const float desired_steering_angle = std::atan(world.vehicle.wheelbase() * curvature);
     const float max_steering =
         world.vehicle.max_steering_degrees * 0.0174532925f;
     const float steering = world.expert_reverse_active
@@ -890,7 +1042,8 @@ Action apply_collision_safety_shield(const World &world, Action action)
         const float signed_step = reversing ? -0.25f : 0.25f;
         const float steering_angle =
             action.steering * world.vehicle.max_steering_degrees * 0.0174532925f;
-        const float curvature = std::tan(steering_angle) / wheelbase;
+        const float curvature = std::tan(steering_angle) / world.vehicle.wheelbase();
+        const float r = world.vehicle.physics.vehicle_radius_m;
         float x = world.vehicle.x;
         float y = world.vehicle.y;
         float heading = world.vehicle.heading;
@@ -906,14 +1059,14 @@ Action apply_collision_safety_shield(const World &world, Action action)
             clearance = std::min(
                 clearance,
                 std::min(
-                    std::min(x - vehicle_radius, map_size - vehicle_radius - x),
-                    std::min(y - vehicle_radius, map_size - vehicle_radius - y)));
+                    std::min(x - r, map_size - r - x),
+                    std::min(y - r, map_size - r - y)));
             for (const auto &obstacle : world.obstacles)
             {
                 clearance = std::min(
                     clearance,
                     std::hypot(x - obstacle.x, y - obstacle.y) -
-                        obstacle.radius - vehicle_radius);
+                        obstacle.radius - r);
             }
         }
 
@@ -1157,8 +1310,33 @@ void set_error(char *buffer, size_t capacity, const std::string &message) noexce
     buffer[length] = '\0';
 }
 
+void validate_vehicle_physics(const VehiclePhysics &p)
+{
+    const auto check = [](float value, float min_v, float max_v, const char *name)
+    {
+        if (!std::isfinite(value) || value < min_v || value > max_v)
+            throw std::invalid_argument(std::string(name) + " 값이 유효 범위를 벗어났습니다.");
+    };
+    check(p.mass_kg, 500.0f, 8000.0f, "차량 질량(kg)");
+    check(p.max_steering_degrees, 10.0f, 45.0f, "최대 조향각(도)");
+    check(p.vehicle_radius_m, 0.5f, 4.0f, "차량 반경(m)");
+    check(p.front_axle_distance_m, 0.4f, 4.0f, "전축 거리(m)");
+    check(p.rear_axle_distance_m, 0.4f, 4.0f, "후축 거리(m)");
+    check(p.steering_time_constant_s, 0.05f, 1.0f, "조향 시정수(s)");
+    check(p.tire_friction_coefficient, 0.2f, 2.0f, "타이어 마찰계수");
+    check(p.front_cornering_stiffness_n_rad, 10000.0f, 200000.0f, "전륜 코너링 강성(N/rad)");
+    check(p.rear_cornering_stiffness_n_rad, 10000.0f, 200000.0f, "후륜 코너링 강성(N/rad)");
+    check(p.rolling_resistance_coeff, 0.001f, 0.1f, "구름 저항 계수");
+    check(p.aero_drag_coeff, 0.05f, 3.0f, "공기 저항 계수");
+    check(p.max_drive_force_n, 1000.0f, 30000.0f, "최대 전진 구동력(N)");
+    check(p.max_reverse_force_n, 500.0f, 15000.0f, "최대 후진 구동력(N)");
+    check(p.max_brake_force_n, 2000.0f, 50000.0f, "최대 제동력(N)");
+    check(p.max_forward_speed_mps, 5.0f, 60.0f, "최대 전진 속도(m/s)");
+    check(p.max_reverse_speed_mps, 2.0f, 20.0f, "최대 후진 속도(m/s)");
+}
+
 void validate_config(int episodes, int obstacle_count, float goal_x, float goal_y,
-                     float mass_kg, float steering_degrees)
+                     const VehiclePhysics &physics)
 {
     if (episodes < 1 || episodes > 5000)
         throw std::invalid_argument("에피소드 수는 1~5000 범위여야 합니다.");
@@ -1167,11 +1345,7 @@ void validate_config(int episodes, int obstacle_count, float goal_x, float goal_
     if (!std::isfinite(goal_x) || !std::isfinite(goal_y) ||
         goal_x < 10.0f || goal_x > 95.0f || goal_y < 10.0f || goal_y > 95.0f)
         throw std::invalid_argument("목적지 좌표는 맵 안쪽 10~95m 범위여야 합니다.");
-    if (!std::isfinite(mass_kg) || mass_kg < 500.0f || mass_kg > 8000.0f)
-        throw std::invalid_argument("차량 질량은 500~8000kg 범위여야 합니다.");
-    if (!std::isfinite(steering_degrees) ||
-        steering_degrees < 10.0f || steering_degrees > 45.0f)
-        throw std::invalid_argument("최대 조향각은 10~45도 범위여야 합니다.");
+    validate_vehicle_physics(physics);
 }
 
 float gaussian_log_probability(const torch::Tensor &action, const torch::Tensor &mean,
@@ -1243,7 +1417,7 @@ struct PolicyEvaluation
 
 PolicyEvaluation evaluate_policy(
     DrivingPolicy &policy, const std::vector<EvaluationScenario> &scenarios,
-    float mass_kg, float steering_degrees)
+    const VehiclePhysics &physics)
 {
     PolicyEvaluation evaluation;
     torch::NoGradGuard no_grad;
@@ -1256,7 +1430,7 @@ PolicyEvaluation evaluate_policy(
         }
         World world(
             scenario.seed, scenario.obstacle_count, scenario.goal_x, scenario.goal_y,
-            mass_kg, steering_degrees);
+            physics);
         world.vehicle.heading = scenario.start_heading;
         world.navigation_path = plan_navigation_path(world);
         for (int step = 0; step < max_episode_steps && !world.done; ++step)
@@ -1575,18 +1749,23 @@ void copy_snapshot(const World &world, DrivingSnapshot &snapshot);
 
 extern "C"
 {
-DRIVING_EXPORT int run_driving_training(
+DRIVING_EXPORT int run_driving_training_with_physics(
     const char *output_directory, int episodes, int obstacle_count, uint32_t training_seed,
-    float goal_x, float goal_y, float mass_kg, float steering_degrees, int resume,
+    float goal_x, float goal_y, const VehiclePhysics *physics_ptr, int resume,
     LogCallback callback, void *user_data, char *error_buffer, size_t error_capacity) noexcept
 {
     try
     {
         if (!output_directory)
             throw std::invalid_argument("학습 결과 경로가 null입니다.");
+        if (!physics_ptr)
+            throw std::invalid_argument("차량 물성 설정이 null입니다.");
         if (resume != 0 && resume != 1)
             throw std::invalid_argument("이어 학습 여부가 올바르지 않습니다.");
-        validate_config(episodes, obstacle_count, goal_x, goal_y, mass_kg, steering_degrees);
+        const VehiclePhysics physics = *physics_ptr;
+        const float mass_kg = physics.mass_kg;
+        const float steering_degrees = physics.max_steering_degrees;
+        validate_config(episodes, obstacle_count, goal_x, goal_y, physics);
         const auto output_path = std::filesystem::u8path(output_directory);
         std::filesystem::create_directories(output_path);
         const auto metrics_path = output_path / "driving_curriculum_metrics_v3.csv";
@@ -1594,6 +1773,7 @@ DRIVING_EXPORT int run_driving_training(
         const auto best_model_path = output_path / "driving_best_policy_stage_v3.pt";
         const auto optimizer_path = output_path / "driving_optimizer_stage_v3.pt";
         const auto curriculum_path = output_path / "driving_curriculum_state_v3.csv";
+        const auto physics_path = output_path / physics_config_filename;
         const auto warm_start_model_path =
             output_path / "driving_best_policy_stage_v2.pt";
         const auto warm_start_latest_model_path =
@@ -1610,6 +1790,13 @@ DRIVING_EXPORT int run_driving_training(
             if (!std::filesystem::is_regular_file(model_path) ||
                 !std::filesystem::is_regular_file(curriculum_path))
                 throw std::runtime_error("단계별 학습 모델과 상태 파일이 필요합니다.");
+            if (std::filesystem::is_regular_file(physics_path))
+            {
+                const auto saved_physics = read_vehicle_physics_file(physics_path);
+                if (!physics_matches(saved_physics, physics))
+                    throw std::invalid_argument(
+                        "이어 학습은 이전 학습과 동일한 차량 물성 설정을 사용해야 합니다.");
+            }
             history = read_training_history(metrics_path);
             progress = read_curriculum_progress(
                 curriculum_path, goal_x, goal_y, obstacle_count, mass_kg, steering_degrees);
@@ -1689,6 +1876,7 @@ DRIVING_EXPORT int run_driving_training(
             optimizer.save(optimizer_archive);
             optimizer_archive.save_to(optimizer_path.string());
             write_curriculum_progress(curriculum_path, progress);
+            write_vehicle_physics_file(physics_path, physics);
         };
         if (progress.stage == completed_training_stage)
         {
@@ -1726,7 +1914,7 @@ DRIVING_EXPORT int run_driving_training(
             archive.save_to(best_model_path.string());
         }
         auto current_evaluation = evaluate_policy(
-            policy, checkpoint_scenarios, mass_kg, steering_degrees);
+            policy, checkpoint_scenarios, physics);
         if (current_evaluation.cancelled)
         {
             save_training_state();
@@ -1741,7 +1929,7 @@ DRIVING_EXPORT int run_driving_training(
             archive.load_from(best_model_path.string());
             saved_best_policy->load(archive);
             best_evaluation = evaluate_policy(
-                saved_best_policy, checkpoint_scenarios, mass_kg, steering_degrees);
+                saved_best_policy, checkpoint_scenarios, physics);
             if (best_evaluation.cancelled)
             {
                 save_training_state();
@@ -1897,7 +2085,7 @@ DRIVING_EXPORT int run_driving_training(
             const float episode_steering = steering_degrees;
             World world(
                 episode_seed, episode_obstacle_count, episode_goal_x, episode_goal_y,
-                episode_mass, episode_steering);
+                physics);
             world.navigation_path = plan_navigation_path(world);
             std::vector<ExpertExample> expert_trajectory;
             expert_trajectory.reserve(max_episode_steps);
@@ -1908,7 +2096,7 @@ DRIVING_EXPORT int run_driving_training(
             {
                 World expert_world(
                     episode_seed, episode_obstacle_count, episode_goal_x, episode_goal_y,
-                    episode_mass, episode_steering);
+                    physics);
                 expert_world.navigation_path = world.navigation_path;
                 for (int step = 0; step < max_episode_steps && !expert_world.done; ++step)
                 {
@@ -1924,7 +2112,7 @@ DRIVING_EXPORT int run_driving_training(
 
                 World reverse_world(
                     episode_seed, episode_obstacle_count, episode_goal_x, episode_goal_y,
-                    episode_mass, episode_steering);
+                    physics);
                 const float goal_bearing =
                     std::atan2(episode_goal_y - reverse_world.vehicle.y,
                                episode_goal_x - reverse_world.vehicle.x);
@@ -2051,7 +2239,7 @@ DRIVING_EXPORT int run_driving_training(
             if (checkpoint_due)
             {
                 const auto current_evaluation =
-                    evaluate_policy(policy, checkpoint_scenarios, mass_kg, steering_degrees);
+                    evaluate_policy(policy, checkpoint_scenarios, physics);
                 if (current_evaluation.cancelled)
                 {
                     save_training_state();
@@ -2095,7 +2283,7 @@ DRIVING_EXPORT int run_driving_training(
                     0x6D2B79F5u + static_cast<uint32_t>(progress.stage),
                     goal_x, goal_y, obstacle_count);
                 const auto stage_evaluation = evaluate_policy(
-                    policy, stage_scenarios, mass_kg, steering_degrees);
+                    policy, stage_scenarios, physics);
                 if (stage_evaluation.cancelled)
                 {
                     save_training_state();
@@ -2108,7 +2296,7 @@ DRIVING_EXPORT int run_driving_training(
                     0xA11CE55u + static_cast<uint32_t>(progress.stage),
                     goal_x, goal_y, obstacle_count);
                 const auto reverse_evaluation = evaluate_policy(
-                    policy, reverse_scenarios, mass_kg, steering_degrees);
+                    policy, reverse_scenarios, physics);
                 if (reverse_evaluation.cancelled)
                 {
                     save_training_state();
@@ -2123,7 +2311,7 @@ DRIVING_EXPORT int run_driving_training(
                         fixed_task_stage, stage_validation_scenarios, 0x4D595DF4u,
                         goal_x, goal_y, obstacle_count);
                     baseline_evaluation = evaluate_policy(
-                        policy, baseline_scenarios, mass_kg, steering_degrees);
+                        policy, baseline_scenarios, physics);
                     if (baseline_evaluation.cancelled)
                     {
                         save_training_state();
@@ -2263,6 +2451,17 @@ DRIVING_EXPORT int run_driving_training(
     }
 }
 
+DRIVING_EXPORT int run_driving_training(
+    const char *output_directory, int episodes, int obstacle_count, uint32_t training_seed,
+    float goal_x, float goal_y, float mass_kg, float steering_degrees, int resume,
+    LogCallback callback, void *user_data, char *error_buffer, size_t error_capacity) noexcept
+{
+    const auto physics = physics_from_legacy(mass_kg, steering_degrees);
+    return run_driving_training_with_physics(
+        output_directory, episodes, obstacle_count, training_seed, goal_x, goal_y,
+        &physics, resume, callback, user_data, error_buffer, error_capacity);
+}
+
 DRIVING_EXPORT int load_driving_policy(
     const char *model_path, char *error_buffer, size_t error_capacity) noexcept
 {
@@ -2293,23 +2492,26 @@ DRIVING_EXPORT int load_driving_policy(
     }
 }
 
-DRIVING_EXPORT int start_driving_simulation(
+DRIVING_EXPORT int start_driving_simulation_with_physics(
     uint32_t seed, int obstacle_count, float goal_x, float goal_y,
-    float mass_kg, float steering_degrees, DrivingSnapshot *snapshot,
+    const VehiclePhysics *physics_ptr, DrivingSnapshot *snapshot,
     char *error_buffer, size_t error_capacity) noexcept
 {
     try
     {
         if (!snapshot)
             throw std::invalid_argument("주행 시뮬레이션 결과 버퍼가 null입니다.");
-        validate_config(1, obstacle_count, goal_x, goal_y, mass_kg, steering_degrees);
+        if (!physics_ptr)
+            throw std::invalid_argument("차량 물성 설정이 null입니다.");
+        const VehiclePhysics physics = *physics_ptr;
+        validate_config(1, obstacle_count, goal_x, goal_y, physics);
         {
             std::lock_guard<std::mutex> lock(policy_mutex);
             if (!loaded_policy)
                 throw std::runtime_error("먼저 주행 정책 모델을 학습하고 불러와야 합니다.");
         }
         auto world = std::make_unique<World>(
-            seed, obstacle_count, goal_x, goal_y, mass_kg, steering_degrees, true);
+            seed, obstacle_count, goal_x, goal_y, physics, true);
         world->navigation_path = plan_navigation_path(*world);
         std::lock_guard<std::mutex> lock(world_mutex);
         active_world = std::move(world);
@@ -2326,6 +2528,16 @@ DRIVING_EXPORT int start_driving_simulation(
         set_error(error_buffer, error_capacity, "알 수 없는 시뮬레이션 초기화 오류입니다.");
         return 1;
     }
+}
+
+DRIVING_EXPORT int start_driving_simulation(
+    uint32_t seed, int obstacle_count, float goal_x, float goal_y,
+    float mass_kg, float steering_degrees, DrivingSnapshot *snapshot,
+    char *error_buffer, size_t error_capacity) noexcept
+{
+    const auto physics = physics_from_legacy(mass_kg, steering_degrees);
+    return start_driving_simulation_with_physics(
+        seed, obstacle_count, goal_x, goal_y, &physics, snapshot, error_buffer, error_capacity);
 }
 
 DRIVING_EXPORT int step_driving_simulation(
