@@ -396,6 +396,17 @@ fn trains_and_runs_seeded_driving_simulation() {
     }
     assert_eq!(reverse_step.collisions, 0);
 
+    let mut stop_snapshot =
+        start_driving_simulation(&library_path, 1234, 0, 30.0, 30.0, 1500.0, 35.0).unwrap();
+    for _ in 0..500 {
+        if stop_snapshot.done != 0 {
+            break;
+        }
+        stop_snapshot = step_driving_simulation(&library_path, stop_snapshot).unwrap();
+    }
+    assert_eq!(stop_snapshot.success, 1);
+    assert_eq!(stop_snapshot.speed_mps, 0.0);
+
     run_driving_training(
         &library_path,
         &output_dir,

@@ -99,6 +99,8 @@ constexpr size_t sensor_count = 8;
 constexpr size_t state_size = 9 + sensor_count;
 constexpr size_t max_obstacles = 64;
 constexpr int max_episode_steps = 500;
+constexpr float goal_radius_m = 3.0f;
+constexpr float goal_stop_speed_mps = 0.05f;
 constexpr char metrics_header[] =
     "episode,seed,obstacle_count,goal_x_m,goal_y_m,mass_kg,steering_degrees,"
     "success,steps,collisions,cumulative_force_n,cumulative_impulse_ns,stage,expert_success,"
@@ -340,7 +342,8 @@ struct World
             if (obstacles.size() != static_cast<size_t>(index + 1))
                 throw std::runtime_error("장애물을 배치하지 못했습니다. 장애물 수를 줄여주세요.");
         }
-        if (distance_to_goal() <= 3.0f)
+        if (distance_to_goal() <= goal_radius_m &&
+            speed_magnitude() <= goal_stop_speed_mps)
         {
             done = true;
             success = true;
@@ -553,9 +556,24 @@ struct World
                  p.rear_axle_distance_m * rear_tire_force) /
                 yaw_inertia;
 
+            const float drive_magnitude =
+                std::min(p.max_drive_force_n * throttle + p.max_reverse_force_n * reverse,
+                         available_longitudinal_force);
+            const float brake_capacity =
+                std::min(p.max_brake_force_n * brake, available_longitudinal_force);
+            const float prev_speed = vehicle.speed;
             vehicle.speed = std::clamp(
                 vehicle.speed + longitudinal_acceleration * physics_time_step,
                 -p.max_reverse_speed_mps, p.max_forward_speed_mps);
+            if (brake > 0.0f && brake_capacity >= drive_magnitude &&
+                ((prev_speed > 0.0f && vehicle.speed <= 0.0f) ||
+                 (prev_speed < 0.0f && vehicle.speed >= 0.0f) ||
+                 std::abs(prev_speed) < 0.05f))
+            {
+                vehicle.speed = 0.0f;
+                vehicle.lateral_speed = 0.0f;
+                vehicle.yaw_rate = 0.0f;
+            }
             vehicle.lateral_speed = std::clamp(
                 vehicle.lateral_speed + lateral_velocity_acceleration * physics_time_step,
                 -12.0f, 12.0f);
@@ -682,13 +700,32 @@ struct World
         {
             collision_force_n = 0.0f;
             const float goal_distance = distance_to_goal();
-            if (goal_distance <= 3.0f)
+            const float speed = speed_magnitude();
+            if (goal_distance < 15.0f)
             {
-                success = true;
-                done = true;
-                reward += 100.0f;
+                const float desired_approach_speed = std::min(
+                    7.0f, std::sqrt(2.0f * 1.5f * std::max(goal_distance - 1.5f, 0.0f)));
+                if (speed > desired_approach_speed)
+                    reward -= 0.15f * std::pow(speed - desired_approach_speed, 2.0f);
             }
-            else if (steps >= max_episode_steps)
+            if (goal_distance <= goal_radius_m)
+            {
+                if (speed <= goal_stop_speed_mps)
+                {
+                    success = true;
+                    done = true;
+                    vehicle.speed = 0.0f;
+                    vehicle.lateral_speed = 0.0f;
+                    vehicle.yaw_rate = 0.0f;
+                    reward += 100.0f;
+                }
+                else
+                {
+                    reward -= 0.5f * speed;
+                    reward += 0.2f * brake;
+                }
+            }
+            if (!done && steps >= max_episode_steps)
             {
                 done = true;
                 reward -= 10.0f;
@@ -965,14 +1002,17 @@ Action navigation_expert_action(World &world)
                                : std::clamp(
                                      desired_steering_angle / max_steering, -1.0f, 1.0f);
     const float distance = world.distance_to_goal();
+    const float stopping_distance = std::max(distance - 2.0f, 0.0f);
     float target_speed =
-        std::min(7.0f, std::sqrt(3.0f * std::max(distance - 1.5f, 0.0f)));
+        std::min(7.0f, std::sqrt(2.0f * 1.2f * stopping_distance));
     target_speed = std::min(
         target_speed, std::sqrt(3.0f / std::max(std::abs(curvature), 0.01f)));
+    if (distance <= goal_radius_m)
+        target_speed = 0.0f;
     float drive = 0.0f;
     float brake = 0.0f;
     const float speed = world.vehicle.speed;
-    if (world.expert_reverse_active)
+    if (world.expert_reverse_active && distance > goal_radius_m)
     {
         ++world.expert_reverse_maneuver_steps;
         ++world.expert_reverse_steps;
@@ -984,6 +1024,11 @@ Action navigation_expert_action(World &world)
         else
             brake = std::clamp((-speed - target_speed) * 0.25f, 0.0f, 0.8f);
     }
+    else if (distance <= goal_radius_m)
+    {
+        drive = 0.0f;
+        brake = std::clamp(0.4f + std::abs(speed) * 0.35f, 0.4f, 1.0f);
+    }
     else if (speed < -0.25f)
     {
         brake = std::clamp(-speed * 0.35f, 0.0f, 0.8f);
@@ -991,12 +1036,12 @@ Action navigation_expert_action(World &world)
     else
     {
         const float forward_speed = std::max(0.0f, speed);
-        drive = forward_speed < target_speed
+        drive = forward_speed < target_speed - 0.1f
                     ? std::clamp(
                           0.12f + (target_speed - forward_speed) * 0.28f, 0.0f, 0.85f)
                     : 0.0f;
-        brake = forward_speed > target_speed + 0.5f
-                    ? std::clamp((forward_speed - target_speed) * 0.25f, 0.0f, 0.8f)
+        brake = forward_speed > target_speed + 0.1f
+                    ? std::clamp((forward_speed - target_speed) * 0.5f, 0.0f, 1.0f)
                     : 0.0f;
     }
     return apply_collision_safety_shield(world, {
@@ -2602,7 +2647,8 @@ DRIVING_EXPORT int set_driving_simulation_goal(
             active_world->success = false;
             active_world->steps = 0;
         }
-        if (active_world->distance_to_goal() <= 3.0f)
+        if (active_world->distance_to_goal() <= goal_radius_m &&
+            active_world->speed_magnitude() <= goal_stop_speed_mps)
         {
             active_world->done = true;
             active_world->success = true;
