@@ -123,6 +123,8 @@ struct Obstacle
     float x;
     float y;
     float radius;
+    float vx = 0.0f;
+    float vy = 0.0f;
 };
 
 struct Vehicle
@@ -335,7 +337,18 @@ struct World
                 const float goal_distance = std::hypot(x - goal_x, y - goal_y);
                 if (start_distance > clearance && goal_distance > clearance)
                 {
-                    obstacles.push_back({x, y, candidate_radius});
+                    float vx = 0.0f;
+                    float vy = 0.0f;
+                    if (index % 3 == 0)
+                    {
+                        std::uniform_real_distribution<float> speed_dist(0.8f, 1.8f);
+                        std::uniform_real_distribution<float> angle_dist(0.0f, 6.2831853f);
+                        const float speed = speed_dist(random);
+                        const float angle = angle_dist(random);
+                        vx = speed * std::cos(angle);
+                        vy = speed * std::sin(angle);
+                    }
+                    obstacles.push_back({x, y, candidate_radius, vx, vy});
                     break;
                 }
             }
@@ -476,6 +489,51 @@ struct World
 
         for (int substep = 0; substep < physics_substeps; ++substep)
         {
+            for (auto &obstacle : obstacles)
+            {
+                if (obstacle.vx == 0.0f && obstacle.vy == 0.0f)
+                    continue;
+                obstacle.x += obstacle.vx * physics_time_step;
+                obstacle.y += obstacle.vy * physics_time_step;
+                const float margin = obstacle.radius + 2.0f;
+                if (obstacle.x < margin)
+                {
+                    obstacle.x = margin;
+                    obstacle.vx = std::abs(obstacle.vx);
+                }
+                else if (obstacle.x > map_size - margin)
+                {
+                    obstacle.x = map_size - margin;
+                    obstacle.vx = -std::abs(obstacle.vx);
+                }
+                if (obstacle.y < margin)
+                {
+                    obstacle.y = margin;
+                    obstacle.vy = std::abs(obstacle.vy);
+                }
+                else if (obstacle.y > map_size - margin)
+                {
+                    obstacle.y = map_size - margin;
+                    obstacle.vy = -std::abs(obstacle.vy);
+                }
+                const float goal_dx = obstacle.x - goal_x;
+                const float goal_dy = obstacle.y - goal_y;
+                const float goal_dist = std::hypot(goal_dx, goal_dy);
+                const float min_goal_dist = obstacle.radius + goal_radius_m + 2.0f;
+                if (goal_dist < min_goal_dist && goal_dist > 1.0e-5f)
+                {
+                    const float nx = goal_dx / goal_dist;
+                    const float ny = goal_dy / goal_dist;
+                    obstacle.x = goal_x + nx * min_goal_dist;
+                    obstacle.y = goal_y + ny * min_goal_dist;
+                    const float dot = obstacle.vx * nx + obstacle.vy * ny;
+                    if (dot < 0.0f)
+                    {
+                        obstacle.vx -= 2.0f * dot * nx;
+                        obstacle.vy -= 2.0f * dot * ny;
+                    }
+                }
+            }
             const float safe_x = vehicle.x;
             const float safe_y = vehicle.y;
             const float safe_heading = vehicle.heading;
