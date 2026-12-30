@@ -2,6 +2,7 @@ mod app;
 mod charts;
 mod config;
 mod data;
+mod driving_store;
 mod driving_ui;
 mod font;
 mod inference;

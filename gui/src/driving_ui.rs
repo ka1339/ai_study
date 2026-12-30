@@ -1,3 +1,6 @@
+use crate::driving_store::{
+    db_path, load_last_driving_state, save_last_driving_state, SavedDrivingState,
+};
 use crate::trainer::{
     load_driving_policy, run_driving_training_with_physics, set_driving_simulation_goal,
     set_training_cancel, start_driving_simulation_with_physics, step_driving_simulation,
@@ -81,21 +84,61 @@ impl DrivingLearning {
             last_update: Instant::now(),
         };
         app.refresh_saved_models();
-        let initial_path = app.active_model_path();
-        if initial_path.is_file() {
-            app.try_load_policy(&initial_path);
-        } else if let Some(first) = app.saved_models.first().cloned() {
-            app.select_saved_model(&first);
-            app.try_load_policy(&first.full_path());
-        } else if app.legacy_model_path().is_file()
-            || app.previous_model_path().is_file()
-            || app.previous_stage_model_path().is_file()
-        {
-            app.status =
-                "이전 주행 모델은 현재 정책과 호환되지 않습니다. 새 물성 모델로 학습하세요."
-                    .to_owned();
+        let state_db = db_path(&app.project_dir);
+        let mut restored_from_db = false;
+        match load_last_driving_state(&state_db) {
+            Ok(Some(saved)) => {
+                app.episodes = saved.episodes;
+                app.obstacle_count = saved.obstacle_count;
+                app.seed = saved.seed;
+                app.goal_x = saved.goal_x;
+                app.goal_y = saved.goal_y;
+                app.physics = saved.physics;
+                app.model_filename = saved.model_filename;
+                app.custom_model_path = saved.custom_model_path;
+                restored_from_db = true;
+                if let Some(loaded_path) = saved.loaded_model_path.filter(|p| p.is_file()) {
+                    app.try_load_policy(&loaded_path);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                app.status = format!("마지막 주행 설정 불러오기 실패: {error}");
+            }
+        }
+        if !app.model_loaded {
+            let initial_path = app.active_model_path();
+            if initial_path.is_file() {
+                app.try_load_policy(&initial_path);
+            } else if !restored_from_db {
+                if let Some(first) = app.saved_models.first().cloned() {
+                    app.select_saved_model(&first);
+                } else if app.legacy_model_path().is_file()
+                    || app.previous_model_path().is_file()
+                    || app.previous_stage_model_path().is_file()
+                {
+                    app.status =
+                        "이전 주행 모델은 현재 정책과 호환되지 않습니다. 새 물성 모델로 학습하세요."
+                            .to_owned();
+                }
+            }
         }
         app
+    }
+
+    fn persist_state(&self) {
+        let state = SavedDrivingState {
+            episodes: self.episodes,
+            obstacle_count: self.obstacle_count,
+            seed: self.seed,
+            goal_x: self.goal_x,
+            goal_y: self.goal_y,
+            physics: self.physics,
+            model_filename: self.model_filename.clone(),
+            custom_model_path: self.custom_model_path.clone(),
+            loaded_model_path: self.loaded_model_path.clone(),
+        };
+        let _ = save_last_driving_state(&db_path(&self.project_dir), &state);
     }
 
     fn library_path(&self) -> PathBuf {
@@ -277,6 +320,7 @@ impl DrivingLearning {
         }
         let target = entry.full_path();
         self.try_load_policy(&target);
+        self.persist_state();
     }
 
     fn try_load_policy(&mut self, path: &Path) -> bool {
@@ -350,6 +394,7 @@ impl DrivingLearning {
         let profile_key = physics.profile_key();
         self.custom_model_path = None;
         self.model_filename = DEFAULT_BEST_MODEL_FILE.to_owned();
+        self.persist_state();
         let worker_output_dir = output_dir.clone();
         thread::spawn(move || {
             let result = run_driving_training_with_physics(
@@ -407,6 +452,7 @@ impl DrivingLearning {
                                     self.physics.profile_key()
                                 );
                             }
+                            self.persist_state();
                         }
                         Ok(TrainingOutcome::Cancelled) => {
                             if active_path.is_file() && self.try_load_policy(&active_path) {
@@ -415,6 +461,7 @@ impl DrivingLearning {
                             } else {
                                 self.status = "학습을 중지했습니다.".to_owned();
                             }
+                            self.persist_state();
                         }
                         Err(error) => {
                             self.status = format!("주행 학습 실패: {error}");
@@ -654,6 +701,7 @@ impl DrivingLearning {
                     self.model_loaded = self.loaded_model_path.as_deref()
                         == Some(active_path.as_path())
                         && active_path.is_file();
+                    self.persist_state();
                 }
             });
 
@@ -730,31 +778,45 @@ impl DrivingLearning {
                     ui.separator();
                     let inputs_enabled = !self.training && !self.simulation_running;
                     if !click_to_drive {
+                        let mut params_changed = false;
                         ui.add_enabled_ui(inputs_enabled, |ui| {
-                            ui.add(
-                                egui::Slider::new(&mut self.episodes, 1..=5000)
-                                    .text("학습 에피소드"),
-                            );
-                            ui.add(
-                                egui::Slider::new(&mut self.obstacle_count, 0..=64)
-                                    .text("최대 랜덤 장애물 수"),
-                            );
+                            params_changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut self.episodes, 1..=5000)
+                                        .text("학습 에피소드"),
+                                )
+                                .changed();
+                            params_changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut self.obstacle_count, 0..=64)
+                                        .text("최대 랜덤 장애물 수"),
+                                )
+                                .changed();
                             ui.horizontal(|ui| {
                                 ui.label("맵 시드");
-                                ui.add(egui::DragValue::new(&mut self.seed).speed(1.0));
+                                params_changed |=
+                                    ui.add(egui::DragValue::new(&mut self.seed).speed(1.0)).changed();
                             });
-                            ui.add(
-                                egui::Slider::new(&mut self.goal_x, 10.0..=95.0)
-                                    .text("목적지 X (m)"),
-                            );
-                            ui.add(
-                                egui::Slider::new(&mut self.goal_y, 10.0..=95.0)
-                                    .text("목적지 Y (m)"),
-                            );
+                            params_changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut self.goal_x, 10.0..=95.0)
+                                        .text("목적지 X (m)"),
+                                )
+                                .changed();
+                            params_changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut self.goal_y, 10.0..=95.0)
+                                        .text("목적지 Y (m)"),
+                                )
+                                .changed();
                             if self.draw_physics_editor(ui) {
                                 self.on_physics_changed();
+                                params_changed = true;
                             }
                         });
+                        if params_changed {
+                            self.persist_state();
+                        }
                     }
                     self.draw_model_selector(ui, inputs_enabled);
                     ui.separator();
