@@ -16,9 +16,15 @@ use std::time::{Duration, Instant};
 const MAP_SIZE: f32 = 100.0;
 const MAP_DISPLAY_SIZE: f32 = 600.0;
 const SIMULATION_INTERVAL: Duration = Duration::from_millis(100);
-const DEFAULT_BEST_MODEL_FILE: &str = "driving_best_policy_stage_v3.pt";
-const DEFAULT_LATEST_MODEL_FILE: &str = "driving_policy_stage_v3.pt";
+const DEFAULT_BEST_MODEL_FILE: &str = "driving_best_policy_v4.pt";
+const DEFAULT_LATEST_MODEL_FILE: &str = "driving_latest_policy_v4.pt";
+const DEFAULT_METRICS_FILE: &str = "driving_metrics_v4.csv";
+const DEFAULT_CURRICULUM_STATE_FILE: &str = "driving_curriculum_state_v4.csv";
 const PHYSICS_CONFIG_FILE: &str = "vehicle_physics.cfg";
+
+fn is_supported_model_filename(filename: &str) -> bool {
+    filename == DEFAULT_BEST_MODEL_FILE || filename == DEFAULT_LATEST_MODEL_FILE
+}
 
 #[derive(Clone)]
 struct SavedModelEntry {
@@ -94,11 +100,25 @@ impl DrivingLearning {
                 app.goal_x = saved.goal_x;
                 app.goal_y = saved.goal_y;
                 app.physics = saved.physics;
-                app.model_filename = saved.model_filename;
-                app.custom_model_path = saved.custom_model_path;
-                restored_from_db = true;
-                if let Some(loaded_path) = saved.loaded_model_path.filter(|p| p.is_file()) {
-                    app.try_load_policy(&loaded_path);
+                if is_supported_model_filename(saved.model_filename.trim()) {
+                    app.model_filename = saved.model_filename;
+                    app.custom_model_path = saved.custom_model_path;
+                    restored_from_db = true;
+                    if let Some(loaded_path) = saved.loaded_model_path.filter(|p| {
+                        p.is_file()
+                            && p.file_name()
+                                .and_then(|n| n.to_str())
+                                .map(is_supported_model_filename)
+                                .unwrap_or(false)
+                    }) {
+                        app.try_load_policy(&loaded_path);
+                    }
+                } else {
+                    app.model_filename = DEFAULT_BEST_MODEL_FILE.to_owned();
+                    app.custom_model_path = None;
+                    app.status =
+                        "이전 버전 주행 모델은 지원하지 않습니다. 새 물성 모델로 학습하세요."
+                            .to_owned();
                 }
             }
             Ok(None) => {}
@@ -113,13 +133,6 @@ impl DrivingLearning {
             } else if !restored_from_db {
                 if let Some(first) = app.saved_models.first().cloned() {
                     app.select_saved_model(&first);
-                } else if app.legacy_model_path().is_file()
-                    || app.previous_model_path().is_file()
-                    || app.previous_stage_model_path().is_file()
-                {
-                    app.status =
-                        "이전 주행 모델은 현재 정책과 호환되지 않습니다. 새 물성 모델로 학습하세요."
-                            .to_owned();
                 }
             }
         }
@@ -191,42 +204,19 @@ impl DrivingLearning {
             return self.resolve_model_path(&self.base_output_dir(), trimmed);
         }
         let profile_dir = self.profile_output_dir();
-        let profile_candidate = self.resolve_model_path(&profile_dir, &self.model_filename);
-        if profile_candidate.is_file() {
-            return profile_candidate;
-        }
-        let base_candidate = self.resolve_model_path(&self.base_output_dir(), &self.model_filename);
-        if base_candidate.is_file() {
-            return base_candidate;
-        }
-        profile_candidate
+        self.resolve_model_path(&profile_dir, &self.model_filename)
     }
 
     fn training_model_path(&self) -> PathBuf {
         self.active_output_dir().join(DEFAULT_LATEST_MODEL_FILE)
     }
 
-    fn legacy_model_path(&self) -> PathBuf {
-        self.base_output_dir().join("driving_policy.pt")
-    }
-
-    fn previous_model_path(&self) -> PathBuf {
-        self.active_output_dir()
-            .join("driving_best_policy_stage_v2.pt")
-    }
-
-    fn previous_stage_model_path(&self) -> PathBuf {
-        self.active_output_dir().join("driving_policy_stage_v2.pt")
-    }
-
     fn metrics_path(&self) -> PathBuf {
-        self.active_output_dir()
-            .join("driving_curriculum_metrics_v3.csv")
+        self.active_output_dir().join(DEFAULT_METRICS_FILE)
     }
 
     fn curriculum_path(&self) -> PathBuf {
-        self.active_output_dir()
-            .join("driving_curriculum_state_v3.csv")
+        self.active_output_dir().join(DEFAULT_CURRICULUM_STATE_FILE)
     }
 
     fn refresh_saved_models(&mut self) {
@@ -248,56 +238,19 @@ impl DrivingLearning {
                 let has_physics = dir.join(PHYSICS_CONFIG_FILE).is_file();
                 for filename in [DEFAULT_BEST_MODEL_FILE, DEFAULT_LATEST_MODEL_FILE] {
                     if dir.join(filename).is_file() {
+                        let role = if filename == DEFAULT_BEST_MODEL_FILE {
+                            "best"
+                        } else {
+                            "latest"
+                        };
                         entries.push(SavedModelEntry {
-                            label: format!("[물성] {key} / {filename}"),
+                            label: format!("[물성:{role}] {key} / {filename}"),
                             dir: dir.clone(),
                             filename: filename.to_owned(),
                             has_physics,
                         });
                     }
                 }
-                if let Ok(files) = fs::read_dir(&dir) {
-                    let mut extra: Vec<_> = files
-                        .filter_map(|entry| entry.ok())
-                        .map(|entry| entry.path())
-                        .filter(|path| {
-                            path.is_file()
-                                && path.extension().and_then(|ext| ext.to_str()) == Some("pt")
-                        })
-                        .collect();
-                    extra.sort();
-                    for path in extra {
-                        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                            continue;
-                        };
-                        if name == DEFAULT_BEST_MODEL_FILE || name == DEFAULT_LATEST_MODEL_FILE {
-                            continue;
-                        }
-                        entries.push(SavedModelEntry {
-                            label: format!("[물성] {key} / {name}"),
-                            dir: dir.clone(),
-                            filename: name.to_owned(),
-                            has_physics,
-                        });
-                    }
-                }
-            }
-        }
-
-        let base_dir = self.base_output_dir();
-        for filename in [
-            DEFAULT_BEST_MODEL_FILE,
-            DEFAULT_LATEST_MODEL_FILE,
-            "driving_best_policy_stage_v2.pt",
-            "driving_policy_stage_v2.pt",
-        ] {
-            if base_dir.join(filename).is_file() {
-                entries.push(SavedModelEntry {
-                    label: format!("[기본] {filename}"),
-                    dir: base_dir.clone(),
-                    filename: filename.to_owned(),
-                    has_physics: base_dir.join(PHYSICS_CONFIG_FILE).is_file(),
-                });
             }
         }
         self.saved_models = entries;
@@ -371,8 +324,8 @@ impl DrivingLearning {
         let output_dir = self.profile_output_dir();
         if resume
             && (!output_dir.join(DEFAULT_LATEST_MODEL_FILE).is_file()
-                || !output_dir.join("driving_curriculum_metrics_v3.csv").is_file()
-                || !output_dir.join("driving_curriculum_state_v3.csv").is_file())
+                || !output_dir.join(DEFAULT_METRICS_FILE).is_file()
+                || !output_dir.join(DEFAULT_CURRICULUM_STATE_FILE).is_file())
         {
             self.status =
                 "현재 물성 모델에 이어 학습할 정책, 학습 이력, 단계 상태 파일이 모두 필요합니다."

@@ -1871,16 +1871,12 @@ DRIVING_EXPORT int run_driving_training_with_physics(
         validate_config(episodes, obstacle_count, goal_x, goal_y, physics);
         const auto output_path = std::filesystem::u8path(output_directory);
         std::filesystem::create_directories(output_path);
-        const auto metrics_path = output_path / "driving_curriculum_metrics_v3.csv";
-        const auto model_path = output_path / "driving_policy_stage_v3.pt";
-        const auto best_model_path = output_path / "driving_best_policy_stage_v3.pt";
-        const auto optimizer_path = output_path / "driving_optimizer_stage_v3.pt";
-        const auto curriculum_path = output_path / "driving_curriculum_state_v3.csv";
+        const auto metrics_path = output_path / "driving_metrics_v4.csv";
+        const auto model_path = output_path / "driving_latest_policy_v4.pt";
+        const auto best_model_path = output_path / "driving_best_policy_v4.pt";
+        const auto optimizer_path = output_path / "driving_optimizer_v4.pt";
+        const auto curriculum_path = output_path / "driving_curriculum_state_v4.csv";
         const auto physics_path = output_path / physics_config_filename;
-        const auto warm_start_model_path =
-            output_path / "driving_best_policy_stage_v2.pt";
-        const auto warm_start_latest_model_path =
-            output_path / "driving_policy_stage_v2.pt";
         TrainingHistory history;
         CurriculumProgress progress;
         progress.goal_x = goal_x;
@@ -1930,26 +1926,11 @@ DRIVING_EXPORT int run_driving_training_with_physics(
             metrics << metrics_header << '\n';
 
         DrivingPolicy policy;
-        bool initialized_from_v2 = false;
         if (resume != 0)
         {
             torch::serialize::InputArchive archive;
             archive.load_from(model_path.string());
             policy->load(archive);
-        }
-        else if (std::filesystem::is_regular_file(warm_start_model_path) ||
-                 std::filesystem::is_regular_file(warm_start_latest_model_path))
-        {
-            torch::serialize::InputArchive archive;
-            const auto &warm_start_path =
-                std::filesystem::is_regular_file(warm_start_model_path)
-                    ? warm_start_model_path
-                    : warm_start_latest_model_path;
-            archive.load_from(warm_start_path.string());
-            policy->load(archive);
-            initialized_from_v2 = true;
-            emit_log(callback, user_data,
-                     "완료된 v2 정책을 불러와 후진 기동 시범으로 미세 조정합니다. 최적화 상태는 새로 시작합니다.");
         }
         constexpr double learning_rate = 0.0001;
         torch::optim::Adam optimizer(
@@ -1992,8 +1973,6 @@ DRIVING_EXPORT int run_driving_training_with_physics(
         std::ostringstream start_message;
         if (resume != 0)
             start_message << "전진·후진 학습 이어가기: ";
-        else if (initialized_from_v2)
-            start_message << "v2 모델 기반 전진·후진 미세 조정 시작: ";
         else
             start_message << "무작위 초기화 전진·후진 기본 학습 시작: ";
         start_message << training_stage_name(progress.stage) << " | " << episodes
