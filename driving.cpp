@@ -441,7 +441,8 @@ struct World
         std::array<float, state_size> state{};
         state[0] = goal_forward / map_size;
         state[1] = goal_left / map_size;
-        state[2] = speed_magnitude() / 30.0f;
+        state[2] = speed_magnitude() /
+                   std::max(1.0f, vehicle.physics.max_forward_speed_mps);
         state[3] = vehicle.longitudinal_acceleration / 6.0f;
         state[4] = vehicle.lateral_acceleration / 6.0f;
         state[5] = vehicle.yaw_rate / 1.5f;
@@ -602,8 +603,12 @@ struct World
                     ? (reverse > throttle ? std::min(longitudinal_force, 0.0f)
                                           : std::max(longitudinal_force, 0.0f))
                     : longitudinal_force;
+            const float max_accel =
+                std::max(3.5f, p.tire_friction_coefficient * 9.81f);
+            const float max_decel =
+                std::max(8.0f, p.tire_friction_coefficient * 9.81f);
             const float longitudinal_acceleration =
-                std::clamp(safe_longitudinal_force / vehicle.mass_kg, -8.0f, 3.5f);
+                std::clamp(safe_longitudinal_force / vehicle.mass_kg, -max_decel, max_accel);
             const float lateral_force_acceleration =
                 lateral_tire_force / vehicle.mass_kg;
             const float lateral_velocity_acceleration =
@@ -1061,10 +1066,17 @@ Action navigation_expert_action(World &world)
                                      desired_steering_angle / max_steering, -1.0f, 1.0f);
     const float distance = world.distance_to_goal();
     const float stopping_distance = std::max(distance - 2.0f, 0.0f);
+    const auto &p = world.vehicle.physics;
+    const float grip_accel = p.tire_friction_coefficient * 9.81f;
+    const float brake_decel =
+        std::clamp(p.max_brake_force_n / world.vehicle.mass_kg, 1.2f, grip_accel);
+    const float comfort_decel = std::clamp(brake_decel * 0.5f, 1.2f, 5.0f);
+    const float corner_accel = std::clamp(grip_accel * 0.6f, 3.0f, 8.0f);
     float target_speed =
-        std::min(7.0f, std::sqrt(2.0f * 1.2f * stopping_distance));
+        std::min(p.max_forward_speed_mps,
+                 std::sqrt(2.0f * comfort_decel * stopping_distance));
     target_speed = std::min(
-        target_speed, std::sqrt(3.0f / std::max(std::abs(curvature), 0.01f)));
+        target_speed, std::sqrt(corner_accel / std::max(std::abs(curvature), 0.01f)));
     if (distance <= goal_radius_m)
         target_speed = 0.0f;
     float drive = 0.0f;
@@ -1138,19 +1150,24 @@ Action apply_collision_safety_shield(const World &world, Action action)
             action.brake = 1.0f;
         }
 
+        const auto &p = world.vehicle.physics;
+        const float max_brake_decel = std::clamp(
+            std::min(p.max_brake_force_n / world.vehicle.mass_kg,
+                     p.tire_friction_coefficient * 9.81f),
+            3.0f, 10.0f);
         const float stopping_distance =
-            speed * 0.25f + speed * speed / (2.0f * 6.0f) + 0.75f;
+            speed * 0.25f + speed * speed / (2.0f * max_brake_decel) + 0.75f;
         const float prediction_distance = std::clamp(
-            stopping_distance + 1.0f, 3.0f, max_sensor_distance);
+            stopping_distance + 1.0f, 3.0f, map_size);
         const float signed_step = reversing ? -0.25f : 0.25f;
         const float steering_angle =
             action.steering * world.vehicle.max_steering_degrees * 0.0174532925f;
         const float curvature = std::tan(steering_angle) / world.vehicle.wheelbase();
-        const float r = world.vehicle.physics.vehicle_radius_m;
+        const float r = p.vehicle_radius_m;
         float x = world.vehicle.x;
         float y = world.vehicle.y;
         float heading = world.vehicle.heading;
-        float clearance = max_sensor_distance;
+        float clearance = prediction_distance;
         const int samples = static_cast<int>(std::ceil(prediction_distance / 0.25f));
         for (int sample = 0; sample < samples; ++sample)
         {
@@ -1174,7 +1191,7 @@ Action apply_collision_safety_shield(const World &world, Action action)
         }
 
         const float safe_distance = std::max(0.0f, clearance - 0.75f);
-        const float safe_speed = std::sqrt(2.0f * 6.0f * safe_distance);
+        const float safe_speed = std::sqrt(2.0f * max_brake_decel * safe_distance);
         if (safe_distance <= 0.05f || speed > safe_speed + 0.15f)
         {
             action.drive = 0.0f;
